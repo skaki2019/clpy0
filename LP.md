@@ -2,9 +2,8 @@
 
 Two **self-contained implementation prompts**, one per solver. Each can be handed off on its
 own to implement that solver. Both solvers share the same primal-dual interior-point core
-(Nesterov–Todd direction, Mizuno–Todd–Ye and Mehrotra predictor-corrector, conservative step
-sizes (narrow/wide central-path neighborhoods) with established convergence, sparse normal
-equations solved with Cholesky-based linear solvers) and differ only in **initialization**:
+(Nesterov–Todd direction, Mizuno–Todd–Ye and Mehrotra predictor-corrector, sparse normal
+equations solved with Cholesky-based direct solvers) and differ only in **initialization**:
 
 - **Prompt 1 — `FeasibleIPM`:** starts from a *given* feasible (or near-feasible) point and
   iterates to optimality.
@@ -14,6 +13,34 @@ equations solved with Cholesky-based linear solvers) and differ only in **initia
 
 They compose as a two-phase pipeline: `EmbeddingIPM` finds a feasible point with $\mu>0$,
 `FeasibleIPM` drives it to optimality. Each also works standalone.
+
+Both solvers share three central-path **neighborhoods** — narrow $N_2(\theta)$,
+$\infty$-norm $N_\infty(\theta)$, and wide $N_{-\infty}(\gamma)$ (default **wide**) — an
+optional **aggressive** Mehrotra boundary step, and a shared **preprocessing** step (§P).
+
+---
+
+# §P Preprocessing (shared, `preprocess=True` by default)
+
+Both solvers accept `preprocess=True` (default) and `rank_tol=1e-8`. When enabled, before
+iterating:
+
+1. **Normalize** $b$ and $c$ independently to $O(1)$: `b ← b/‖b‖∞`, `c ← c/‖c‖∞` (zero norms
+   guarded). This is what keeps the HSD embedding off the $\tau\to0$ ray on badly-scaled data
+   (e.g. dfl001, bnl1).
+2. **Equilibrate** $A$ to unit max-norm: a few (6) sweeps of row then column scaling,
+   `A ← diag(r)⁻¹A`, `b ← b/r` (rows), then `A ← A diag(c)⁻¹`, `c ← c/c` (columns), tracking
+   the cumulative scales.
+3. **Detect and drop dependent rows** (rank detection). A cheap CHOLMOD factorization of
+   $AA^\top$ decides full row rank; if it fails, a rank-revealing QR (column-pivoted QR of the
+   Gram matrix $AA^\top$) selects a maximal independent set of rows (relative tolerance
+   `rank_tol`). A dependent row is dropped **only if** $b$ satisfies the same row-dependency;
+   otherwise $Ax=b$ is linearly infeasible and $A$ is left intact so the embedding can produce
+   its Farkas certificate. Dropped rows are re-expanded with `y_i = 0` in the output.
+
+All scale factors are recorded so the returned `x, y, s`, `mu`, and residuals are mapped back
+**exactly** to the original problem's coordinates; `FeasibleIPM` scales its starting point in.
+Set `preprocess=False` to skip this entirely.
 
 ---
 
@@ -31,7 +58,7 @@ $$ \text{(P)}\ \min_{x}\ c^\top x \ \ \text{s.t.}\ A x=b,\ x\ge 0 ;\qquad
 $A\in\mathbb{R}^{m\times n}$, $b\in\mathbb{R}^m$, $c\in\mathbb{R}^n$; $x,s\in\mathbb{R}^n$,
 $y\in\mathbb{R}^m$. (Nonnegativity is on $x\ge0$, not on $b$.)
 
-## 1.2 Inputs (NumPy, `float64`, **no preprocessing**)
+## 1.2 Inputs (NumPy, `float64`)
 
 | Input | Type | Meaning |
 |---|---|---|
@@ -44,6 +71,7 @@ $y\in\mathbb{R}^m$. (Nonnegativity is on $x\ge0$, not on $b$.)
 | `y0` | `np.ndarray` `(m,)` | dual start |
 
 Full matrix $A=[A_d\ |\ A_s\ |\ A_f]$, $n=n_d+n_s+n_f$; vectors $x,c,s$ split the same way.
+Preprocessing (§P) is applied by default; `preprocess=False` disables it.
 
 ## 1.3 Core iteration (Nesterov–Todd direction)
 
@@ -73,81 +101,91 @@ $$ M = A\,\Theta\,A^\top
      + \underbrace{A_f\,\Theta_f\,A_f^\top}_{\text{dense, rank}\le n_f}. $$
 
 $M$ is SPD if $A$ has full row rank. Solve $M\Delta y=\text{rhs}$ by direct **Cholesky**, chosen
-by structure: (a) $n_f=0$ → sparse Cholesky (CHOLMOD via `sksparse.cholmod`, fall back to
-`splu`, then dense for small $m$); (b) $n_f>0$, small $m$ → assemble dense $M$, LAPACK
-`?potrf` (`scipy.linalg.cho_factor`); (c) $n_f>0$, large $m$ → **product-form Cholesky**
-(sparse Cholesky of the diagonal+sparse part, then rank-one updates $\theta_{f,j}f_j f_j^\top$
-for the dense columns) or MINRES/CG with an implicit block-wise matvec. On non-positive pivot
-or failure, add $\lambda I$ ($10^{-10}\le\lambda\le10^{-8}$, scaled by $\operatorname{tr}M$),
-retry once; still failing → `numerical_error`.
+by structure: (a) $n_f=0$ → sparse Cholesky (CHOLMOD via `sksparse.cholmod`); (b) $n_f>0$, small
+$m$ → assemble dense $M$, LAPACK `?potrf` (`scipy.linalg.cho_factor`); (c) $n_f>0$, large $m$ →
+**product-form Cholesky** (sparse Cholesky of the diagonal+sparse part, then rank-one updates
+for the dense columns). When CHOLMOD reports a non-positive pivot, add $\lambda I$ and retry,
+escalating $\lambda$ through $\{0,\ 10^{-12},\ 10^{-10},\ 10^{-8}\}\times\operatorname{mean}\,
+\operatorname{diag}M$; `splu` is used only as a fallback when `sksparse` is *not installed*.
+Still failing after the ladder → `numerical_error`.
 
 ## 1.5 Directions (`direction="mty"` or `"mehrotra"`)
 
-**Mizuno–Todd–Ye (MTY)** — provably polynomial, the default. From $N_2(0.25)$:
-1. predictor ($\sigma=0$); take the largest step $\alpha\le\alpha_{\max}$ staying in $N_2(0.5)$;
-2. corrector ($\sigma=1$) at that point; step $\alpha=1$.
+**Mizuno–Todd–Ye (MTY)** — provably polynomial, the default. Predictor ($\sigma=0$) to the
+neighborhood boundary, then a centering corrector ($\sigma=1$) that returns toward the central
+path. $O(\sqrt n\log(1/\varepsilon))$ iterations; the wide-neighborhood (Sturm–Zhang) variant
+keeps the same $O(\sqrt n\,L)$-type bound.
 
-Each pair returns to $N_2(0.25)$ and cuts $\mu$ by $\ge1-\delta/\sqrt{n}$
-($O(\sqrt n\log(1/\varepsilon))$ iterations). A **wide-neighborhood variant** (Sturm–Zhang
-predictor-corrector) uses $N_{-\infty}(\gamma)$ in place of $N_2(\cdot)$: larger predictor
-steps, same $O(\sqrt n\,L)$-type bound.
+**Mehrotra predictor-corrector** — higher-order practical speed. Affine predictor; trial
+$\mu^{\text{aff}}$; $\sigma=(\mu^{\text{aff}}/\mu)^3$; corrector with second-order term
+$r_c=\sigma\mu e-Xs\,e-\Delta X^{\text{aff}}\Delta s^{\text{aff}}\,e$, reusing the factorization.
 
-**Mehrotra predictor-corrector** — higher-order practical speed. Use a **provably convergent
-safeguarded variant** (Salahi–Peng–Terlaky 2007), not the original boundary-step heuristic:
-affine predictor; trial $\mu^{\text{aff}}$; $\sigma=(\mu^{\text{aff}}/\mu)^3$; corrector with
-second-order term $r_c=\sigma\mu e-Xs\,e-\Delta X^{\text{aff}}\Delta s^{\text{aff}}\,e$; then a
-**conservative** neighborhood step (§1.6) with a **safeguard** that keeps the iterate in the
-chosen neighborhood (giving the step size a positive lower bound) — clip, or fall back to a
-centering step, if it would leave. The classic $\approx0.9995$ boundary step is *not* used.
-This variant has polynomial iteration complexity: $O(n^2\log(1/\varepsilon))$, reducible to
-$O(n\log(1/\varepsilon))$ (Salahi–Peng–Terlaky), and $O(n^{3/2}\log(1/\varepsilon))$ via the
-predictor-cut variant (Salahi–Terlaky 2008).
+Two step-size rules:
 
-## 1.6 Neighborhoods and conservative step size
+- **Safeguarded** (default, `aggressive=False`): take a *conservative* neighborhood step (§1.6),
+  with a fallback to a centering step if the direction would leave the neighborhood (Salahí–
+  Peng–Terlaky). Polynomial iteration complexity.
+- **Aggressive** (`aggressive=True`): use the classic boundary step
+  $\alpha=0.9995\cdot\alpha_{\max}$ (for both the affine trial step and the final step) and no
+  neighborhood enforcement. Fewer iterations (≈ SeDuMi speed) but **no polynomial worst-case
+  guarantee**. `aggressive` is ignored for `direction="mty"`.
+
+## 1.6 Neighborhoods and step size
 
 Let $\alpha_{\max}$ be the largest step keeping $x+\alpha\Delta x\ge0$ and
-$s+\alpha\Delta s\ge0$. Maintain iterates in one of two central-path neighborhoods (selectable
+$s+\alpha\Delta s\ge0$. Maintain iterates in one of three central-path neighborhoods (selectable
 via `neighborhood`):
 
 - **Narrow** $N_2(\theta)=\{x>0,\ s>0:\ \|Xs\,e-\mu e\|_2\le\theta\mu\}$, $\theta\in(0,1)$.
+- **Inf** $N_\infty(\theta)=\{x>0,\ s>0:\ \|Xs\,e-\mu e\|_\infty\le\theta\mu\}$, i.e.
+  $(1-\theta)\mu\le x_i s_i\le(1+\theta)\mu$ — a box around the central path.
 - **Wide** $N_{-\infty}(\gamma)=\{x>0,\ s>0:\ x_i s_i\ge\gamma\mu\ \forall i\}$, $\gamma\in(0,1)$
-  (Sturm & Zhang, 1995) — a one-sided lower bound only, so products may be arbitrarily large
-  above $\mu$; the region extends "widely" around the central path.
+  (Sturm & Zhang, 1995) — a one-sided lower bound only; the region extends "widely" around the
+  central path. **This is the default** (`neighborhood="wide"`, $\gamma=0.5$).
 
-Backtrack from $\alpha_{\max}$ (factor $0.5$) until the new point lies in the chosen
-neighborhood. Narrow: MTY uses $N_2(0.25)\to N_2(0.5)\to N_2(0.25)$, Mehrotra uses $N_2(0.5)$.
-Wide: both use $N_{-\infty}(\gamma)$ with e.g. $\gamma=0.5$ (or $0.1$). No aggressive boundary
-steps — this keeps both variants inside a **theoretically convergent** regime. The wide
-neighborhood admits larger predictor steps; Sturm & Zhang show a predictor-corrector method in
-this region retains the $O(\sqrt n\,L)$-type iteration bound.
+For the safeguarded (non-aggressive) rule, backtrack from $\alpha_{\max}$ by factor $0.5$ until
+the new point lies in the chosen neighborhood. Default neighborhood parameters:
+`gamma=0.5, theta_pred=0.5, theta_corr=0.25`. The wide neighborhood admits much larger steps
+than the narrow 2-norm one (which can force $\alpha\ll1$ and hence many iterations); the narrow
+neighborhood is the more robust choice for rank-deficient / ill-conditioned problems.
 
 ## 1.7 Stopping
 
 Stop on any of: **optimal** ($\mu\le\varepsilon_{\text{opt}}$ and residuals
-$\le\varepsilon_{\text{feas}}$, relative, defaults $10^{-8}$); **no progress** (no duality-gap
-improvement for $k$ consecutive iterations, default $k=20$); **numerical error** (Cholesky
-failure after regularization, or NaN/Inf); **iteration limit** (default `max_iter=100`).
+$\le\varepsilon_{\text{feas}}$, defaults $10^{-8}$; after preprocessing $b,c$ are $O(1)$ so
+absolute tolerances act as relative ones); **no progress** (no duality-gap improvement for
+$k$ consecutive iterations, default $k=20$); **numerical error** (factorization failure after
+the regularization ladder, or NaN/Inf); **iteration limit** (default `max_iter=500`). A
+*numerically-optimal* escape: if a step fails but the gap is already at tolerance and the
+residuals are within a modest floor (`max(tol_feas, 1e-6)`), report `optimal` rather than
+`numerical_error` (ill-conditioned tails such as dfl001 cannot reach `1e-8`).
 
 ## 1.8 API and output
 
 ```python
 def feasible_ipm(A_diag, A_sparse, A_dense, b, c, x0, y0, s0, *,
-                 direction="mty", neighborhood="narrow",
+                 direction="mty", neighborhood="wide",
                  tol_opt=1e-8, tol_feas=1e-8,
-                 max_iter=100, row0=0) -> IPMResult:
+                 max_iter=500, row0=0,
+                 gamma=0.5, theta_pred=0.5, theta_corr=0.25, no_progress_k=20,
+                 preprocess=True, rank_tol=1e-8, verbose=False,
+                 aggressive=False) -> IPMResult:
     ...
 ```
 `IPMResult`: `x, y, s, mu, status`, `status ∈ {"optimal","no_progress","numerical_error",
-"iter_limit"}`, iteration count, final residuals.
+"iter_limit"}`, iteration count, final residuals (all in original coordinates). With
+`verbose=True`, print a SeDuMi-style table — `it : b'y  gap  rate  p_feas  d_feas` — one line
+per iteration, in original coordinates.
 
 ## 1.9 Acceptance tests
 
 Correct $c^\top x$ on diagonal-only, sparse-only, dense-only, and mixed instances; both
-directions converge; `mty` stays in the chosen neighborhood ($N_2(\cdot)$ or
-$N_{-\infty}(\cdot)$) every iterate; both narrow and wide neighborhoods converge; the diagonal
-block contributes only a diagonal term, the sparse block is factored sparsely, dense columns use
-product-form Cholesky or dense LAPACK; stops on no-progress and on Cholesky failure; never emits
-NaN or loops forever; no preprocessing anywhere.
+directions converge; the iterate stays in the chosen neighborhood (narrow $N_2$, inf $N_\infty$,
+or wide $N_{-\infty}$) every (safeguarded) iterate; all three neighborhoods converge; the
+diagonal block contributes only a diagonal term, the sparse block is factored sparsely, dense
+columns use product-form Cholesky or dense LAPACK; preprocessing recovers exact
+original-coordinate results; dependent-row removal makes the normal matrix SPD on rank-deficient
+data; stops on no-progress and on factorization failure; never emits NaN or loops forever.
 
 ---
 
@@ -159,7 +197,7 @@ duality gap $\mu>0$ (and can continue to optimality) **without any feasibility a
 ## 2.1 Problem and inputs
 
 Same problem (P)/(D) and the same NumPy inputs as §1.1–1.2 (`b`, `c`, `A_diag`, `A_sparse`,
-`A_dense`). **No** starting point is given.
+`A_dense`). **No** starting point is given. Preprocessing (§P) is applied by default.
 
 ## 2.2 Homogeneous self-dual embedding (Ye–Todd–Mizuno)
 
@@ -181,13 +219,46 @@ The system is **self-dual**, and $(x^0,y^0,s^0,\tau^0,\theta^0,\kappa^0)$ is an 
 Complementarity pairs: $(x,s)$ and $(\tau,\kappa)$, with
 $\mu_{\text{hsd}}=(x^\top s+\tau\kappa)/(n+1)$.
 
-## 2.3 Core iteration
+## 2.3 Core iteration (reduced normal equations)
 
-Run the **same** IPM core as Prompt 1 (§1.3–1.6) on this enlarged, skew-symmetric problem: same
-NT direction $\Theta=\operatorname{diag}(x/s)$, same sparsity-aware normal equations (the extra
-$\tau,\theta,\kappa$ columns/rows are appended to $A,b,c$), same MTY/Mehrotra directions, same
-conservative neighborhood step (narrow or wide, §1.6), same stopping (§1.7). The normal matrix
-of the embedded problem is SPD under the same conditions.
+Run the **same** MTY/Mehrotra directions, neighborhoods, and stopping as Prompt 1, but the
+Newton step is computed by **reducing to the normal equations** rather than factoring the full
+$(2n+m+3)$ augmented system.
+
+The full Newton system (columns $[x,\ y,\ \tau,\ \theta,\ s,\ \kappa]$) is
+
+$$ \begin{aligned}
+A\,dx - b\,d\tau + r_p\,d\theta &= -r_1,\\
+A^\top dy - c\,d\tau + ds + r_d\,d\theta &= -r_2,\\
+-c^\top dx + b^\top dy + r_g\,d\theta - d\kappa &= -r_3,\\
+s^\top dx + \kappa\,d\tau + x^\top ds + \tau\,d\kappa - \nu\,d\theta &= -r_4,\\
+S\,dx + X\,ds &= r_{cx},\qquad \kappa\,d\tau + \tau\,d\kappa = r_{ct},
+\end{aligned} $$
+
+where $r_{cx}, r_{ct}$ are the complementarity targets. Reduce it as follows:
+
+1. **$d\theta$ decouples** (self-duality): $d\theta = (e^\top r_{cx} + r_{ct} + r_4)/\nu$.
+2. Eliminate $ds = X^{-1}(r_{cx}-S\,dx)$, $d\kappa = (r_{ct}-\kappa\,d\tau)/\tau$, and
+   $dx = \Theta\,(A^\top dy - c\,d\tau + r_d\,d\theta + X^{-1}r_{cx} + r_2)$ with
+   $\Theta=\operatorname{diag}(x/s)$.  (Here $r_d$ is the fixed constant from §2.2, while
+   $r_1,\dots,r_4$ are the current residuals of the four embedding equations, kept $\approx0$.)
+3. This leaves a $2\times2$ block system in $(dy, d\tau)$:
+
+$$ \begin{bmatrix} M & \alpha \\ \beta^\top & \delta \end{bmatrix}
+   \begin{bmatrix} dy \\ d\tau \end{bmatrix} = \begin{bmatrix} r_y \\ r_t \end{bmatrix},
+   \qquad
+   M = A\Theta A^\top,\ \ \alpha = -(A\Theta c + b),\ \ \beta = b - A\Theta c,\ \
+   \delta = c^\top\Theta c + \kappa/\tau . $$
+
+   Solve by a **Schur complement on $M$** (one sparse-Cholesky factorization, two solves):
+   $u = M^{-1}\alpha$, $v = M^{-1}r_y$, $\sigma = \delta - \beta^\top u$,
+   $d\tau = (r_t - \beta^\top v)/\sigma$, $dy = v - d\tau\,u$. Guard $\sigma$ against
+   catastrophic cancellation ($\sigma$ is a sum of nonnegative terms; clamp a near-zero
+   computed value to a small floor).
+4. Back-substitute $dx$, $ds$, $d\kappa$.
+
+`M` is the same sparse SPD normal matrix as §1.4, handled by the same solver (CHOLMOD +
+regularization ladder), so the embedding reuses the entire sparsity strategy.
 
 ## 2.4 Extraction
 
@@ -204,42 +275,53 @@ dual infeasible/primal unbounded if $c^\top x<0$ (a primal ray).
 ```python
 def embedding_ipm(A_diag, A_sparse, A_dense, b, c, *,
                   target_mu=None,        # stop early once duality gap <= target_mu (mu > 0)
-                  direction="mty", neighborhood="narrow",
+                  direction="mty", neighborhood="wide",
                   tol_opt=1e-8, tol_feas=1e-8,
-                  max_iter=100, row0=0) -> EmbeddingResult:
+                  max_iter=500, row0=0,
+                  gamma=0.5, theta_pred=0.5, theta_corr=0.25, no_progress_k=20,
+                  preprocess=True, rank_tol=1e-8, verbose=False,
+                  aggressive=False) -> EmbeddingResult:
     ...
 ```
 `EmbeddingResult`: extracted `x, y, s, mu, tau, theta`, plus
 `status ∈ {"feasible_point","optimal","primal_infeasible","dual_infeasible","no_progress",
-"numerical_error","iter_limit"}`. With `target_mu` set, stop once the extracted point is
-feasible to `tol_feas` with gap $\le$ `target_mu` — this is the "find a feasible point with
-$\mu>0$" (Phase-I) mode. Provide `to_feasible_start()` that returns a valid $(x^0,y^0,s^0)$ for
-`FeasibleIPM` (small residuals allowed; `FeasibleIPM` absorbs them).
+"numerical_error","iter_limit"}`, all in original coordinates. With `target_mu` set, stop once
+the extracted point is feasible to `tol_feas` with gap $\le$ `target_mu` — the "find a feasible
+point with $\mu>0$" (Phase-I) mode. Provide `to_feasible_start()` that returns a valid
+$(x^0,y^0,s^0)$ for `FeasibleIPM` (small residuals allowed; `FeasibleIPM` absorbs them).
+`verbose=True` prints the same SeDuMi-style per-iteration table as §1.8.
 
 ## 2.6 Acceptance tests
 
 Recovers a feasible point with $\mu>0$ from an arbitrary start; converges to optimality when run
-to the end; reports infeasibility/unboundedness on infeasible instances; `mty` stays in the chosen
-neighborhood ($N_2(\cdot)$ or $N_{-\infty}(\cdot)$); reuses the sparsity/linear-solver strategy
-of §1.4; stops on no-progress and on Cholesky failure; no preprocessing.
+to the end; reports infeasibility/unboundedness on infeasible instances; the reduced Newton step
+matches the full-system solve to ~1e-13 on well-posed problems; reuses the §1.4 linear-solver
+strategy (CHOLMOD + regularization ladder); preprocessing recovers exact original-coordinate
+results and makes the normal matrix SPD on rank-deficient data; stops on no-progress and on
+factorization failure; never emits NaN or loops forever.
 
 ---
 
 # Shared reference (normative for both prompts)
 
-- **Neighborhoods:** narrow $N_2(\theta)=\{x>0,\ s>0:\|Xs\,e-\mu e\|_2\le\theta\mu\}$,
-  $\theta\in(0,1)$; wide $N_{-\infty}(\gamma)=\{x>0,\ s>0:\ x_i s_i\ge\gamma\mu\}$,
-  $\gamma\in(0,1)$ (Sturm & Zhang, 1995). $\alpha_{\max}$ = largest step keeping
-  $x+\alpha\Delta x\ge0$, $s+\alpha\Delta s\ge0$; backtrack by $0.5$ until in the chosen
-  neighborhood.
+- **Neighborhoods:** narrow $N_2(\theta)=\{x>0,\ s>0:\|Xs\,e-\mu e\|_2\le\theta\mu\}$;
+  inf $N_\infty(\theta)=\{x>0,\ s>0:\|Xs\,e-\mu e\|_\infty\le\theta\mu\}$;
+  wide $N_{-\infty}(\gamma)=\{x>0,\ s>0:\ x_i s_i\ge\gamma\mu\}$ (Sturm & Zhang, 1995).
+  $\alpha_{\max}$ = largest step keeping $x+\alpha\Delta x\ge0$, $s+\alpha\Delta s\ge0$;
+  backtrack by $0.5$ until in the chosen neighborhood (safeguarded rule only). Default:
+  `neighborhood="wide"`, `gamma=0.5`, `theta_pred=0.5`, `theta_corr=0.25`.
 - **Linear-solver strategy** (must be honored by both): sparse Cholesky (CHOLMOD via
   `sksparse.cholmod`) when $n_f=0$; dense LAPACK `?potrf` when $m$ small or $n_f$ large;
   product-form Cholesky (Goldfarb–Scheinberg) for the sparse+dense mix when $m$ is large —
   factor $\operatorname{diag}(A_{\text{diag}}^2\odot\theta_d)+A_s\Theta_sA_s^\top$, then apply
-  rank-one updates for each dense column; regularize $\lambda I$ once on failure, else stop
-  `numerical_error`.
-- **Convergence:** conservative, neighborhood-based steps only; MTY retains its $O(\sqrt n)$
-  polynomial bound in both narrow and wide neighborhoods (Sturm–Zhang); Mehrotra is used in its
-  **safeguarded variant** (Salahi–Peng–Terlaky), which keeps iterates in the neighborhood and
-  has polynomial complexity — never the unsafeguarded $\approx0.9995$ boundary-step heuristic.
-- **No preprocessing** is performed anywhere in either pipeline.
+  rank-one updates for each dense column. On a non-positive pivot, regularize with the
+  $\lambda I$ ladder $\{0,10^{-12},10^{-10},10^{-8}\}\times\operatorname{mean}\operatorname{diag}
+  M$; `splu` only when CHOLMOD is unavailable; else stop `numerical_error`.
+- **Convergence:** the safeguarded (default) rule is conservative and neighborhood-based — MTY
+  keeps its $O(\sqrt n)$ bound in all three neighborhoods, and Mehrotra (Salahí–Peng–Terlaky)
+  is polynomial. The optional `aggressive=True` Mehrotra boundary step
+  ($\alpha=0.9995\,\alpha_{\max}$) is a **practical-speed** mode with no polynomial guarantee;
+  it is off by default.
+- **Preprocessing:** normalization ($b,c$ to $O(1)$), equilibration ($A$ to unit max-norm), and
+  tolerance-based dependent-row removal (rank-revealing QR of $AA^\top$, `rank_tol=1e-8`, with a
+  $b$-consistency check) are performed by default; `preprocess=False` disables them.
