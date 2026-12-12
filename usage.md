@@ -9,9 +9,10 @@ path-following solver for the LP with weighted log terms in the objective.
 
 | function | what it does | starting point |
 |---|---|---|
-| `embedding_ipm` | homogeneous self-dual embedding (Ye–Todd–Mizuno); finds a feasible point or an optimal point, and certifies infeasibility/unboundedness | not needed |
-| `feasible_ipm` | given-start predictor-corrector IPM; drives a (near-)feasible point to optimality | required (`x0, y0, s0`) |
+| `embedding_ipm` | homogeneous self-dual embedding (Ye–Todd–Mizuno); finds a feasible point or an optimal point, and certifies infeasibility/unboundedness; with `A_sdp`/`sdp_sizes` it handles SDP blocks (NT scaling, dense-column treatment) | not needed |
+| `feasible_ipm` | given-start predictor-corrector IPM; drives a (near-)feasible point to optimality; with `A_sdp`/`sdp_sizes` it handles SDP blocks given the SDP start `X0, S0` | required (`x0, y0, s0`; plus `X0, S0` for SDP blocks) |
 | `logdet_ipm` | LP with log terms in the objective, $\min c^\top x-\sum_j d_j\log x_j$ s.t. $Ax=b$, $x\ge0$, by the layered long-step algorithm of Tsuchiya–Xia (2007) | not needed |
+| `feasible_ipm_sdp` | LP with additional semidefinite (SDP) blocks, Nesterov–Todd direction; every SDP block is treated as a dense block | optional (defaults to the interior point $x=s=e$, $X_k=S_k=I$) |
 
 The two compose as a two-phase pipeline (§ below). Each also works standalone.
 
@@ -106,6 +107,84 @@ primal-dual gap $x^\top s-\sum_j d_j(1+\log x_js_j)\to0$.
 
 ---
 
+## SDP blocks: `feasible_ipm_sdp`
+
+Solves the LP with additional semidefinite (PSD) cone blocks,
+
+$$\min_x\ c^\top x + \sum_k \langle C_k, X_k\rangle \quad\text{s.t.}\quad
+Ax + \sum_k A_k\,\mathrm{svec}(X_k)=b,\quad x\ge0,\quad X_k\succeq0,$$
+
+with the Nesterov–Todd direction (mty/mehrotra predictor-corrector, wide
+$N_{-\infty}$ / narrow $N_2$ neighborhoods). The data layout:
+
+- `A_sdp`: a list of dense `m × n_k` matrices, `n_k = p_k(p_k+1)/2`, one per
+  block; `sdp_sizes`: the block sizes `p_k`. The columns use the isometric
+  `svec` convention (`_svec`/`_smat`): diagonal, then $\sqrt2\cdot$upper
+  triangle, so $\langle X,S\rangle=\mathrm{tr}(XS)=\mathrm{svec}(X)\cdot
+  \mathrm{svec}(S)$.
+- `c` holds `[c_l; svec(C_1); ...; svec(C_K)]`; the LP part of `A` is the
+  usual `[A_diag | A_sparse | A_dense]`.
+
+**All SDP blocks are treated as dense blocks**: each block contributes the
+dense columns $U_k = A_k(R_k\otimes R_k)$, $R_kR_k^\top = W_k$ (the NT
+scaling point), to the normal matrix $A\Theta A^\top + \sum_k U_kU_k^\top$,
+which is handled by the existing dense / product-form (Woodbury) dispatch —
+no sparsity of the SDP data is exploited. The neighborhoods are applied to
+the cone's complementarity vector $[x*s;\ \mathrm{ev}(X_1^{1/2}S_1X_1^{1/2});
+\ldots]$, whose mean is $\mu$.
+
+```python
+from lp_solver import feasible_ipm_sdp, _svec
+
+r = feasible_ipm_sdp(A_diag, A_sparse, A_dense, b, c, A_sdp, sdp_sizes)
+assert r.status == "optimal"
+x = r.x                  # LP part
+X1, X2 = r.X             # SDP blocks (PSD matrices)
+print("objective:", float(c @ np.concatenate([r.x] + [_svec(Xk) for Xk in r.X])))
+```
+
+`feasible_ipm_sdp(...) -> SDPIPMResult` with fields `x, y, s` (LP part), `X, S`
+(lists of the PSD blocks), `mu, status, iterations, primal_res, dual_res,
+primal_rel, dual_rel, gap_rel`.
+
+The same support is available through the main entry points, so the two
+conic solvers compose like the LP pair:
+
+```python
+from lp_solver import embedding_ipm, feasible_ipm
+
+# Phase I: a feasible point with gap <= 1.0 (NT-scaled self-dual embedding)
+e = embedding_ipm(A_diag, A_sparse, A_dense, b, c, target_mu=1.0,
+                  preprocess=False, A_sdp=A_sdp, sdp_sizes=sdp_sizes)
+assert e.status == "feasible_point"
+
+# Phase II: drive the feasible point to optimality (NT direction)
+r = feasible_ipm(A_diag, A_sparse, A_dense, b, c, e.x, e.y, e.s,
+                 preprocess=False, A_sdp=A_sdp, sdp_sizes=sdp_sizes,
+                 X0=e.X, S0=e.S)
+assert r.status == "optimal"
+```
+
+With SDP blocks `preprocess` must be `False` (scaling is not defined on the
+svec'd columns), `feasible_ipm` requires the SDP start `X0/S0` (one PSD
+matrix per block) and treats `polish` as a no-op, and the embedding
+supports `direction="mty"` only (plus the usual `target_mu`, `tol_opt`,
+`tol_feas`, `max_iter`, `no_progress_k`, `verbose`, neighborhood widths).
+
+Parameters of `feasible_ipm_sdp`: `direction` in `{"mty", "mehrotra"}` (default `"mty"`),
+`neighborhood` in `{"wide", "narrow"}` (default `"wide"`), plus `tol_opt,
+tol_feas, max_iter, row0, gamma, theta_pred, theta_corr, no_progress_k,
+verbose`. The start `(x0, y0, s0, X0, S0)` defaults to the interior point
+$x=s=e$, $y=0$, $X_k=S_k=I$; the solver first centers the start onto the
+central path (forward $\sigma=1$ steps), so it works from an infeasible
+start (the Newton system carries the infeasibility residuals). No
+preprocessing is performed — scale the data yourself; the HSD embedding is
+not extended to the SDP cone. As with `feasible_ipm`, `mty`+`wide` is the
+fast default and `mehrotra`+`narrow` is the most reliable; `mehrotra`+`wide`
+can stall just above the tolerance on hard instances.
+
+---
+
 ## Requirements
 
 - Python 3, `numpy`, `scipy`.
@@ -183,7 +262,8 @@ print("objective:", float(c @ r.x))
 | `primal_res`, `dual_res` | residuals (`‖b−Ax‖`, `‖c−Aᵀy−s‖`) |
 | `primal_rel`, `dual_rel`, `gap_rel` | DIMACS-style residuals relative to the data scale (meaningful on badly-scaled problems) |
 | `polished` | `True` when the point was crossed over to a vertex by basis identification |
-| `to_feasible_start()` | returns `(x0, y0, s0)` usable by `feasible_ipm` (only for `feasible_point`/`optimal`) |
+| `X`, `S` | extracted SDP blocks `X_k/tau`, `S_k/tau` (empty for the plain LP embedding) |
+| `to_feasible_start()` | returns `(x0, y0, s0)` usable by `feasible_ipm` (only for `feasible_point`/`optimal`; pass `e.X, e.S` as `X0, S0` when SDP blocks are present) |
 
 `feasible_ipm(...) -> IPMResult` with fields `x, y, s, mu, status, iterations, primal_res,
 dual_res, primal_rel, dual_rel, gap_rel, polished`, where `status ∈ {"optimal",
@@ -282,6 +362,7 @@ problem's coordinates.
 | `no_progress_k` | `20` | iterations without gap improvement before `"no_progress"` |
 | `row0` | `0` | diagonal-block row offset |
 | `target_mu` | `None` | embedding only: stop once gap ≤ `target_mu` (Phase I) |
+| `A_sdp`, `sdp_sizes` | `None` | optional SDP blocks (list of dense `m × p_k(p_k+1)/2` matrices, block sizes); `preprocess` must be `False`, `X0/S0` required by `feasible_ipm`, the embedding supports `direction="mty"` only |
 
 ---
 

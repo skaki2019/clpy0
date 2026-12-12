@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 from scipy import sparse
-from scipy.linalg import cho_factor, cho_solve, qr
+from scipy.linalg import cho_factor, cho_solve, qr, solve_triangular
 from scipy.sparse.linalg import splu
 
 try:  # optional: CHOLMOD sparse Cholesky (scikit-sparse)
@@ -45,9 +45,11 @@ __all__ = [
     "IPMResult",
     "EmbeddingResult",
     "LogdetResult",
+    "SDPIPMResult",
     "feasible_ipm",
     "embedding_ipm",
     "logdet_ipm",
+    "feasible_ipm_sdp",
 ]
 
 
@@ -93,6 +95,9 @@ class EmbeddingResult:
     dual_rel: float
     gap_rel: float
     polished: bool = False  # True when basis-identification crossover was applied
+    X: list = field(default_factory=list)   # extracted SDP blocks X_k / tau
+    S: list = field(default_factory=list)   # extracted SDP blocks S_k / tau
+                                            # (empty for the plain LP embedding)
 
     def to_feasible_start(self):
         """Return (x0, y0, s0) usable as the start of :func:`feasible_ipm`."""
@@ -140,9 +145,18 @@ class LPData:
 
     ``A = [A_diag | A_sparse | A_dense]``; the diagonal block is ``m x n_d`` with
     column ``j`` having value ``A_diag[j]`` at row ``row0 + j``.
+
+    Optional SDP (semidefinite cone) blocks: ``A_sdp`` is a list of dense
+    ``m x n_k`` matrices with ``n_k = p_k (p_k + 1) / 2`` (the isometric ``svec``
+    of the ``p_k x p_k`` symmetric matrix block, diag then sqrt(2)-scaled upper
+    triangle), and ``sdp_sizes`` lists the ``p_k``.  The variable then is
+    ``(x, X_1, ..., X_K)`` with ``x >= 0`` and ``X_k >= 0`` (PSD); ``c`` holds
+    ``[c; svec(C_1); ...; svec(C_K)]``.  ``A_sdp=None`` keeps the plain LP
+    layout unchanged.
     """
 
-    def __init__(self, b, c, A_diag, A_sparse, A_dense, row0=0):
+    def __init__(self, b, c, A_diag, A_sparse, A_dense, row0=0,
+                 A_sdp=None, sdp_sizes=None):
         self.b = np.asarray(b, dtype=float).ravel()
         self.c = np.asarray(c, dtype=float).ravel()
         self.m = self.b.size
@@ -171,7 +185,35 @@ class LPData:
             raise ValueError("A_dense must have m rows")
         self.n_f = self.A_dense.shape[1]
 
-        self.n = self.n_d + self.n_s + self.n_f
+        self.n_l = self.n_d + self.n_s + self.n_f
+
+        # -- SDP blocks (semidefinite cone variables) --------------------------
+        if A_sdp is None:
+            A_sdp = []
+        elif not isinstance(A_sdp, (list, tuple)):
+            A_sdp = [A_sdp]
+        if sdp_sizes is None:
+            sdp_sizes = []
+        elif not isinstance(sdp_sizes, (list, tuple)):
+            sdp_sizes = [sdp_sizes]
+        self.A_sdp = [np.asarray(Ak, dtype=float) for Ak in A_sdp]
+        self.sdp_sizes = [int(p) for p in sdp_sizes]
+        if len(self.A_sdp) != len(self.sdp_sizes):
+            raise ValueError("A_sdp and sdp_sizes must have the same length")
+        self.idx_sdp = []
+        self.n_sdp = 0
+        off = self.n_l
+        for Ak, p in zip(self.A_sdp, self.sdp_sizes):
+            nk = p * (p + 1) // 2
+            if Ak.ndim != 2 or Ak.shape != (self.m, nk):
+                raise ValueError(
+                    f"SDP block must be m x p(p+1)/2 = ({self.m}, {nk}), "
+                    f"got {Ak.shape}")
+            self.idx_sdp.append(slice(off, off + nk))
+            off += nk
+            self.n_sdp += nk
+
+        self.n = off
         if self.n != self.c.size:
             raise ValueError(
                 f"c has size {self.c.size} but total columns are {self.n}")
@@ -180,7 +222,7 @@ class LPData:
 
         self.idx_d = slice(0, self.n_d)
         self.idx_s = slice(self.n_d, self.n_d + self.n_s)
-        self.idx_f = slice(self.n_d + self.n_s, self.n)
+        self.idx_f = slice(self.n_d + self.n_s, self.n_l)
 
         # CHOLMOD symbolic factorization of the normal matrix, built lazily and
         # reused across iterations (see ``_symbolic_factor``).
@@ -203,6 +245,8 @@ class LPData:
             out += self.A_sparse @ v[self.idx_s]
         if self.n_f:
             out += self.A_dense @ v[self.idx_f]
+        for Ak, sl in zip(self.A_sdp, self.idx_sdp):
+            out += Ak @ v[sl]
         return out
 
     def AT_matvec(self, w):
@@ -215,6 +259,8 @@ class LPData:
             out[self.idx_s] = self.A_sparse.T @ w
         if self.n_f:
             out[self.idx_f] = self.A_dense.T @ w
+        for Ak, sl in zip(self.A_sdp, self.idx_sdp):
+            out[sl] = Ak.T @ w
         return out
 
     def full_sparse(self):
@@ -229,6 +275,7 @@ class LPData:
             blocks.append(self.A_sparse)
         if self.n_f:
             blocks.append(sparse.csr_matrix(self.A_dense))
+        blocks.extend(sparse.csr_matrix(Ak) for Ak in self.A_sdp)
         if blocks:
             return sparse.hstack(blocks, format="csr")
         return sparse.csr_matrix((self.m, self.n), dtype=float)
@@ -420,11 +467,19 @@ class _NormalEquation:
     * no dense columns  -> sparse Cholesky / LU on the sparse part;
     * dense, small m    -> assemble dense M, LAPACK ``?potrf``;
     * dense, large m    -> product-form (Woodbury) via the sparse factor.
+
+    ``u_extra`` optionally adds already-scaled dense columns ``U`` so that the
+    matrix is ``A Theta A^T + U U^T`` -- used by the SDP solver, whose blocks
+    contribute ``U_k = A_k (R_k ⊗ R_k)`` with ``R_k R_k^T = W_k`` (see
+    ``_newton_direction_sdp``), i.e. the SDP blocks are handled by the same
+    dense-column dispatch as ``A_dense``.
     """
 
-    def __init__(self, data, theta):
+    def __init__(self, data, theta, u_extra=None):
         self._data = data
         self._theta = np.asarray(theta, dtype=float)
+        self._u_extra = (None if u_extra is None
+                         else np.asarray(u_extra, dtype=float))
         self._ready = False
         self._solve = None
         self._U = self._Z = self._ss = self._H_solve = None
@@ -445,18 +500,26 @@ class _NormalEquation:
             M_s = sparse.csr_matrix((data.m, data.m))
         M_s = (M_s + sparse.diags(g)).tocsc()
 
-        if data.n_f == 0:
+        n_extra = 0 if self._u_extra is None else self._u_extra.shape[1]
+        if data.n_f == 0 and n_extra == 0:
             self._solve = _factor_sparse(M_s, sym=_symbolic_factor(data, M_s),
                                          rung=data._reg_rung)
-        elif data.m <= _DENSE_M or data.n_f > _WOODBURY_MAX:
+        elif data.m <= _DENSE_M or data.n_f + n_extra > _WOODBURY_MAX:
             M = M_s.toarray() + (data.A_dense * theta[data.idx_f]) @ data.A_dense.T
+            if n_extra:
+                M = M + self._u_extra @ self._u_extra.T
             self._solve = _factor_dense(M, rung=data._reg_rung_dense)
         else:
-            U = data.A_dense * np.sqrt(theta[data.idx_f])   # m x n_f
+            if data.n_f:
+                U = data.A_dense * np.sqrt(theta[data.idx_f])   # m x n_f
+                if n_extra:
+                    U = np.hstack([U, self._u_extra])
+            else:
+                U = self._u_extra
             ss = _factor_sparse(M_s, sym=_symbolic_factor(data, M_s),
                                 rung=data._reg_rung)
-            Z = ss(U)                                        # m x n_f
-            H = np.eye(data.n_f) + U.T @ Z
+            Z = ss(U)                                        # m x n_dense
+            H = np.eye(U.shape[1]) + U.T @ Z
             self._U, self._Z, self._ss = U, Z, ss
             self._H_solve = _factor_dense(H, rung=data._reg_rung_dense)
         self._ready = True
@@ -1125,7 +1188,8 @@ def feasible_ipm(A_diag, A_sparse, A_dense, b, c, x0, y0, s0, *,
                  tol_opt=1e-8, tol_feas=1e-8, max_iter=500, row0=0,
                  gamma=0.5, theta_pred=0.5, theta_corr=0.25, no_progress_k=20,
                  preprocess=True, rank_tol=1e-8, verbose=False,
-                 aggressive=False, adaptive=False, polish=True):
+                 aggressive=False, adaptive=False, polish=True,
+                 A_sdp=None, sdp_sizes=None, X0=None, S0=None):
     """Solve ``min c^T x s.t. A x = b, x >= 0`` from a given start.
 
     ``direction`` in {"mty", "mehrotra"}; ``neighborhood`` in {"narrow" (N_2),
@@ -1140,7 +1204,36 @@ def feasible_ipm(A_diag, A_sparse, A_dense, b, c, x0, y0, s0, *,
     ``polish`` (default) a converged "optimal" point is crossed over to a true
     vertex by basis identification (the interior point is kept if no certified
     optimal basis is found).
+
+    **SDP blocks**: with ``A_sdp`` (a list of dense ``m x n_k`` matrices with
+    ``n_k = p_k (p_k + 1) / 2``) and ``sdp_sizes`` (the block sizes ``p_k``),
+    the problem is the mixed LP + SDP cone problem
+    ``min c^T x + sum <C_k, X_k> s.t. A x + sum A_k svec(X_k) = b,
+    x >= 0, X_k >= 0`` with ``c = [c_l; svec(C_1); ...]``, solved by the
+    Nesterov-Todd direction with the SDP blocks treated as dense blocks (see
+    :func:`feasible_ipm_sdp`).  The SDP start ``X0, S0`` (one ``p_k x p_k``
+    PSD matrix per block) is required.  ``preprocess`` must be ``False``
+    (scaling is not defined on the svec'd columns), ``adaptive``/``aggressive``
+    are not supported, and ``polish`` is a no-op (no basis identification on
+    the SDP cone).
     """
+    if A_sdp is not None:
+        if preprocess:
+            raise ValueError("preprocessing is not supported with SDP blocks; "
+                             "pass preprocess=False")
+        if adaptive or aggressive:
+            raise ValueError("adaptive/aggressive are not supported with "
+                             "SDP blocks")
+        if X0 is None or S0 is None:
+            raise ValueError("X0 and S0 (one PSD matrix per SDP block) are "
+                             "required when A_sdp is given")
+        return feasible_ipm_sdp(A_diag, A_sparse, A_dense, b, c, A_sdp,
+                                sdp_sizes, x0=x0, y0=y0, s0=s0, X0=X0, S0=S0,
+                                direction=direction, neighborhood=neighborhood,
+                                tol_opt=tol_opt, tol_feas=tol_feas,
+                                max_iter=max_iter, row0=row0, gamma=gamma,
+                                theta_pred=theta_pred, theta_corr=theta_corr,
+                                no_progress_k=no_progress_k, verbose=verbose)
     x = np.asarray(x0, dtype=float).copy()
     y = np.asarray(y0, dtype=float).copy()
     s = np.asarray(s0, dtype=float).copy()
@@ -1391,7 +1484,8 @@ def embedding_ipm(A_diag, A_sparse, A_dense, b, c, *,
                   tol_opt=1e-8, tol_feas=1e-8, max_iter=500, row0=0,
                   gamma=0.5, theta_pred=0.5, theta_corr=0.25, no_progress_k=20,
                   preprocess=True, rank_tol=1e-8, verbose=False,
-                  aggressive=False, adaptive=False, polish=True):
+                  aggressive=False, adaptive=False, polish=True,
+                  A_sdp=None, sdp_sizes=None):
     """Solve via the homogeneous self-dual embedding (no feasible start needed).
 
     With ``target_mu`` set, stop once an extracted point is feasible (to
@@ -1408,7 +1502,32 @@ def embedding_ipm(A_diag, A_sparse, A_dense, b, c, *,
     "optimal" point is crossed over to a true vertex by basis identification
     (skipped in ``target_mu`` mode, which must return a strictly interior
     point for ``feasible_ipm``).
+
+    **SDP blocks**: with ``A_sdp``/``sdp_sizes`` (see :func:`feasible_ipm`),
+    the self-dual embedding is extended to the mixed LP + SDP cone with the
+    Nesterov-Todd scaling (all SDP blocks treated as dense blocks).  The
+    extracted SDP blocks are returned in the ``X``/``S`` fields of
+    :class:`EmbeddingResult`.  Only ``direction="mty"`` is supported,
+    ``preprocess`` must be ``False``, and ``adaptive``/``aggressive`` are not
+    supported; ``polish`` is a no-op.
     """
+    if A_sdp is not None:
+        if preprocess:
+            raise ValueError("preprocessing is not supported with SDP blocks; "
+                             "pass preprocess=False")
+        if adaptive or aggressive:
+            raise ValueError("adaptive/aggressive are not supported with "
+                             "SDP blocks")
+        if direction != "mty":
+            raise ValueError("only direction='mty' is supported with "
+                             "SDP blocks")
+        return _embedding_sdp(A_diag, A_sparse, A_dense, b, c, A_sdp,
+                              sdp_sizes, target_mu=target_mu,
+                              neighborhood=neighborhood, tol_opt=tol_opt,
+                              tol_feas=tol_feas, max_iter=max_iter, row0=row0,
+                              gamma=gamma, theta_pred=theta_pred,
+                              theta_corr=theta_corr,
+                              no_progress_k=no_progress_k, verbose=verbose)
     scaling = None
     orig = None
     if preprocess:
@@ -2279,3 +2398,1016 @@ def logdet_ipm(A_diag, A_sparse, A_dense, b, c, d, *,
                         fixed_count=fixed_count, primal_res=p_res,
                         dual_res=d_res, primal_rel=p_rel, dual_rel=d_rel,
                         gap_rel=gap_rel, mu_path=mu_path)
+
+
+# ---------------------------------------------------------------------------
+# SDP blocks (semidefinite cone variables) for the primal-dual IPM
+#
+# min  c^T x + sum_k <C_k, X_k>   s.t.   A x + sum_k A_k svec(X_k) = b,
+#                                       x >= 0,  X_k >= 0 (PSD).
+#
+# The Nesterov-Todd direction of the mixed problem reduces to the plain LP
+# normal equations plus, per SDP block, a dense rank-n_k contribution
+# A_k (W_k ⊗ W_k) A_k^T with the NT scaling point
+# W_k = X^{1/2}(X^{1/2} S X^{1/2})^{-1} X^{1/2}.  All SDP blocks are treated
+# as DENSE blocks: the contribution is factored as U_k U_k^T with the dense
+# columns U_k = A_k (R_k ⊗ R_k), R_k R_k^T = W_k, and handed to the existing
+# dense / product-form (Woodbury) dispatch of _NormalEquation.  The LP blocks
+# use Theta = x/s exactly as before.  See the docstring of feasible_ipm_sdp.
+# ---------------------------------------------------------------------------
+
+def _svec(M):
+    """Isometric vec of a symmetric p x p matrix: diag, then sqrt(2) * upper
+    triangle (column by column).  <X, S> = tr(X S) = svec(X) . svec(S)."""
+    M = np.asarray(M, dtype=float)
+    p = M.shape[0]
+    v = np.empty(p * (p + 1) // 2)
+    v[:p] = np.diag(M)
+    k = p
+    for j in range(1, p):
+        v[k:k + j] = np.sqrt(2.0) * M[:j, j]
+        k += j
+    return v
+
+
+def _smat(v):
+    """Inverse of :func:`_svec` (the symmetric p x p matrix of a vec)."""
+    v = np.asarray(v, dtype=float).ravel()
+    p = int(round((np.sqrt(8.0 * v.size + 1.0) - 1.0) / 2.0))
+    M = np.zeros((p, p))
+    M[np.arange(p), np.arange(p)] = v[:p]
+    k = p
+    for j in range(1, p):
+        M[:j, j] = v[k:k + j] / np.sqrt(2.0)
+        M[j, :j] = v[k:k + j] / np.sqrt(2.0)
+        k += j
+    return M
+
+
+def _sdp_nt_scaling(X, S):
+    """Nesterov-Todd scaling data of one SDP block.
+
+    Returns ``(W, R, V, V_inv, ev)``.  With ``L = X^{1/2}`` and
+    ``M = L S L = P D P^T``, the scaling factor is ``R = L P D^{-1/4} P^T``,
+    the NT scaling point is ``W = R R^T`` (so ``W S W = X``), and the scaled
+    point ``V = R^T S R = R^{-1} X R^{-T}`` (``V`` has the square roots of
+    the complementarity eigenvalues, ``V^2`` similar to ``M``).  ``ev`` holds
+    the eigenvalues of ``M = X^{1/2} S X^{1/2}`` -- the block's mu-scale
+    complementarity spectrum (equal to ``mu I`` at the centered pair
+    ``X S = mu I``), which plays the role of ``x * s`` in the neighborhoods.
+    ``V_inv`` is computed from the eigendecomposition of ``V``; the direction
+    equations are evaluated through ``V`` rather than ``S^{-1}`` because
+    ``S`` can be nearly singular while ``V`` stays bounded by the
+    neighborhood.
+    """
+    X = (np.asarray(X, dtype=float) + np.asarray(X, dtype=float).T) / 2.0
+    S = (np.asarray(S, dtype=float) + np.asarray(S, dtype=float).T) / 2.0
+    # eigenvalue floors relative to each block's own scale (the analog of the
+    # proactive static regularization of the normal-equation factorization):
+    # complementarity ratios can span hundreds of orders of magnitude near
+    # the optimum, and scaling eigenvalues below ~1e-14 of the block scale
+    # are pure roundoff -- clipping them keeps D^{-1/4} (and hence R, V,
+    # V^-1) finite without touching well-conditioned blocks.
+    lam_x, Qx = np.linalg.eigh(X)
+    lam_x = np.maximum(lam_x, 1e-14 * lam_x.max())
+    L = (Qx * np.sqrt(lam_x)) @ Qx.T                 # X^{1/2}
+    M = L @ S @ L
+    M = (M + M.T) / 2.0
+    D, P = np.linalg.eigh(M)                          # M = P D P^T
+    D = np.maximum(D, 1e-14 * D.max())
+    R = ((L @ P) * (1.0 / D ** 0.25)) @ P.T           # L M^{-1/4}
+    W = R @ R.T
+    V = R.T @ S @ R
+    V = (V + V.T) / 2.0
+    ev = np.maximum(np.linalg.eigvalsh(M), 0.0)       # mu-scale spectrum
+    Qv = np.linalg.eigh(V)[1]
+    ev_V = np.linalg.eigvalsh(V)
+    ev_V = np.maximum(ev_V, 1e-14 * ev_V.max())
+    V_inv = (Qv * (1.0 / ev_V)) @ Qv.T
+    return W, R, V, V_inv, ev
+
+
+def _sdp_u_columns(Ak, R, p):
+    """Dense columns ``U_k = A_k (R ⊗ R)`` in the svec basis (m x n_k):
+    the SDP block's contribution to the normal matrix is
+    ``A_k (W ⊗ W) A_k^T = U_k U_k^T`` for the NT scaling point ``W = R R^T``.
+    """
+    m = Ak.shape[0]
+    nk = p * (p + 1) // 2
+    U = np.empty((m, nk))
+    col = 0
+    for i in range(p):
+        for j in range(i, p):
+            B = np.zeros((p, p))
+            if i == j:
+                B[i, i] = 1.0
+            else:
+                B[i, j] = B[j, i] = 1.0 / np.sqrt(2.0)   # svec^{-1}(e_ij)
+            U[:, col] = Ak @ _svec(R @ B @ R.T)
+            col += 1
+    return U
+
+
+def _sdp_alpha_max(X, dX):
+    """Largest alpha keeping ``X + alpha dX`` PSD (inf if dX is a PSD
+    direction), from the generalized eigenvalues of ``dX v = -lam X v``."""
+    try:
+        L = np.linalg.cholesky(X)
+        Y = solve_triangular(L, dX, lower=True)
+        M = solve_triangular(L, Y.T, lower=True).T
+        M = (M + M.T) / 2.0
+        ev = np.linalg.eigvalsh(M)
+    except np.linalg.LinAlgError:
+        return 0.0
+    if ev.size == 0 or ev[0] >= 0.0:
+        return np.inf
+    return -1.0 / ev[0]
+
+
+def _sdp_mu(data, x, s, X_list, S_list):
+    """Average complementarity of the mixed LP + SDP problem:
+    (x.s + sum_k tr(X_k S_k)) / (n_l + sum_k p_k)."""
+    tot = float(x @ s)
+    dim = data.n_l
+    for Xk, Sk, p in zip(X_list, S_list, data.sdp_sizes):
+        tot += float(np.sum(Xk * Sk))
+        dim += p
+    return tot / dim
+
+
+def _sdp_xs_augmented(data, x, s, X_list, S_list):
+    """The cone's complementarity vector [x * s; ev(M_1); ...; ev(M_K)] with
+    ``M_k = X_k^{1/2} S_k X_k^{1/2}`` whose mean is mu -- the SDP blocks
+    contribute their mu-scale complementarity spectrum."""
+    xs = np.asarray(x * s, dtype=float)
+    for Xk, Sk in zip(X_list, S_list):
+        _, _, _, _, ev = _sdp_nt_scaling(Xk, Sk)
+        xs = np.concatenate([xs, ev])
+    return xs
+
+
+def _sdp_in_neighborhood(data, x, s, X_list, S_list, cfg, which):
+    """Membership in the cone neighborhood: the existing narrow/wide checks
+    applied to the augmented complementarity vector (its mean is mu)."""
+    xs = _sdp_xs_augmented(data, x, s, X_list, S_list)
+    return _in_neighborhood(xs, np.ones(xs.size), cfg, which)
+
+
+def _sdp_step_to_neighborhood(data, x, s, X_list, S_list,
+                              dx, ds, dX_list, dS_list, cfg, which):
+    """Largest alpha <= 1 keeping the LP part positive, every SDP block PSD,
+    and the candidate inside the chosen neighborhood (backtracked by 0.5)."""
+    amax = min(_alpha_max(x, dx), _alpha_max(s, ds))
+    for Xk, dXk in zip(X_list, dX_list):
+        amax = min(amax, _sdp_alpha_max(Xk, dXk))
+    for Sk, dSk in zip(S_list, dS_list):
+        amax = min(amax, _sdp_alpha_max(Sk, dSk))
+    a = 1.0 if not np.isfinite(amax) else min(amax, 1.0)
+    while a > _MIN_STEP:
+        xn = x + a * dx
+        sn = s + a * ds
+        if ((xn.size and np.min(xn) <= 0.0)
+                or (sn.size and np.min(sn) <= 0.0)):
+            a *= 0.5
+            continue
+        Xn = [Xk + a * dXk for Xk, dXk in zip(X_list, dX_list)]
+        Sn = [Sk + a * dSk for Sk, dSk in zip(S_list, dS_list)]
+        if _sdp_in_neighborhood(data, xn, sn, Xn, Sn, cfg, which):
+            return a
+        a *= 0.5
+    return 0.0
+
+
+def _newton_direction_sdp(data, x, y, s, X_list, S_list, sigma, mu,
+                          normal=None, r_c_l_extra=None, r_c_sdp_extra=None):
+    """One Nesterov-Todd step of the mixed LP + SDP problem.
+
+    Per SDP block the NT linearization is (in the scaled space where
+    X and S map to the common V = W^{1/2} S W^{1/2} = W^{-1/2} X W^{-1/2})
+
+        dX + W dS W = sigma mu S^{-1} - X      (= S^{-1} (sigma mu I - X S)),
+
+    which mirrors the LP equation S dx + X ds = r_c.  Eliminating dX gives
+    the normal matrix  M = A_l Theta A_l^T + sum_k A_k (W_k ⊗ W_k) A_k^T
+    with Theta = x/s and the right-hand side
+
+        rhs = r_p + A_l Theta r_d,l - A_l S^{-1} r_c,l
+                  + sum_k A_k svec(W_k r_d,k W_k - S_k^{-1} r_c,k).
+
+    The SDP contribution A_k (W_k ⊗ W_k) A_k^T = U_k U_k^T is handed to
+    :class:`_NormalEquation` as dense columns ``U_k = A_k (R_k ⊗ R_k)``
+    with ``R_k R_k^T = W_k`` -- i.e. every SDP block is treated as a dense
+    block.  A
+    reused ``normal`` (same point, e.g. the affine step of the Mehrotra
+    iteration) skips rebuilding the factorization.  ``r_c_l_extra`` /
+    ``r_c_sdp_extra`` add Mehrotra second-order terms to the targets; the
+    SDP term is in the *scaled* space (the symmetrized product of the scaled
+    affine directions, ``-(dx~_aff ds~_aff + ds~_aff dx~_aff)/2``), so the
+    unscaled direction satisfies ``dX + W dS W = R (sigma mu V^{-1} - V +
+    extra) R^T``.
+    """
+    K = len(data.sdp_sizes)
+    n_l = data.n_l
+    r_p = data.b - data.A_matvec(
+        np.concatenate([x] + [_svec(Xk) for Xk in X_list]))
+    r_d_l = data.c[:n_l] - data.AT_matvec(y)[:n_l] - s
+    r_c_l = sigma * mu - x * s
+    if r_c_l_extra is not None:
+        r_c_l = r_c_l + r_c_l_extra
+    theta_l = x / s
+
+    W_list, R_list, V_list, V_inv_list = [], [], [], []
+    U_cols = []
+    r_dk_list = []
+    for k in range(K):
+        p = data.sdp_sizes[k]
+        Xk, Sk = X_list[k], S_list[k]
+        W, R, V, V_inv, _ = _sdp_nt_scaling(Xk, Sk)
+        W_list.append(W)
+        R_list.append(R)
+        V_list.append(V)
+        V_inv_list.append(V_inv)
+        U_cols.append(_sdp_u_columns(data.A_sdp[k], R, p))
+        r_dk = (_smat(data.c[data.idx_sdp[k]])
+                - _smat(data.A_sdp[k].T @ y) - Sk)
+        r_dk_list.append(r_dk)
+
+    # right-hand side; the complementarity target enters through the scaled
+    # point (sigma mu S^{-1} - X = R (sigma mu V^{-1} - V) R^T), which stays
+    # bounded even when S is nearly singular; the Mehrotra second-order term
+    # enters through S^{-1} r_c_extra directly
+    rhs = r_p + data.A_matvec(np.concatenate(
+        [theta_l * r_d_l, np.zeros(data.n_sdp)]))
+    rhs = rhs - data.A_matvec(np.concatenate(
+        [r_c_l / s, np.zeros(data.n_sdp)]))
+    for k in range(K):
+        term = (W_list[k] @ r_dk_list[k] @ W_list[k]
+                - R_list[k] @ (sigma * mu * V_inv_list[k] - V_list[k])
+                @ R_list[k].T)
+        if r_c_sdp_extra is not None:
+            # scaled second-order term; dX carries +R extra R^T, so the
+            # right-hand side of the normal equations carries -A R extra R^T
+            term = term - R_list[k] @ r_c_sdp_extra[k] @ R_list[k].T
+        rhs = rhs + data.A_sdp[k] @ _svec(term)
+
+    # solve, with one refinement pass whose residual uses the full M
+    if normal is None:
+        u_extra = (np.hstack(U_cols) if K else None)
+        normal = _NormalEquation(data, theta_l, u_extra=u_extra)
+    dy = normal.solve(rhs)
+    Mdy = data.A_matvec(np.concatenate(
+        [theta_l * data.AT_matvec(dy)[:n_l], np.zeros(data.n_sdp)]))
+    for k in range(K):
+        Mdy = Mdy + data.A_sdp[k] @ _svec(
+            W_list[k] @ _smat(data.A_sdp[k].T @ dy) @ W_list[k])
+    res = rhs - Mdy
+    if float(np.linalg.norm(res)) > 1e-12 * (1.0 + float(np.linalg.norm(rhs))):
+        dy = dy + normal.solve(res)
+
+    # back-substitute
+    ds = r_d_l - data.AT_matvec(dy)[:n_l]
+    dx = (r_c_l - x * ds) / s
+    dS_list, dX_list = [], []
+    for k in range(K):
+        # r_dk = A_k^T dy + dS at the new point; dX through the scaled space
+        # (stable near the boundary, unlike the raw sigma mu S^{-1} - X form)
+        dSk = r_dk_list[k] - _smat(data.A_sdp[k].T @ dy)
+        dS_t = R_list[k].T @ dSk @ R_list[k]
+        dx_t = sigma * mu * V_inv_list[k] - V_list[k] - dS_t
+        if r_c_sdp_extra is not None:
+            dx_t = dx_t + r_c_sdp_extra[k]
+        dx_t = (dx_t + dx_t.T) / 2.0
+        dXk = R_list[k] @ dx_t @ R_list[k].T
+        dS_list.append(dSk)
+        dX_list.append(dXk)
+    return dx, dy, ds, dX_list, dS_list, normal
+
+
+def _sdp_center(data, x, y, s, X, S, cfg, max_steps=8):
+    """Center the iterate onto the cone's central path with forward sigma = 1
+    steps (the analog of :func:`_center_lp`).  The default interior start is
+    feasible and centered in the complementarity sense but far from the path
+    (its dual slacks are arbitrary), which the narrow ball cannot absorb; a
+    few forward centering steps fix that before the predictor-corrector loop.
+    """
+    for _ in range(max_steps):
+        mu = _sdp_mu(data, x, s, X, S)
+        dx, dy, ds, dX, dS, _ = _newton_direction_sdp(
+            data, x, y, s, X, S, 1.0, mu)
+        amax = min(_alpha_max(x, dx), _alpha_max(s, ds))
+        for Xk, dXk in zip(X, dX):
+            amax = min(amax, _sdp_alpha_max(Xk, dXk))
+        for Sk, dSk in zip(S, dS):
+            amax = min(amax, _sdp_alpha_max(Sk, dSk))
+        # the forward steps are not neighborhood-checked, so cap them at 0.5:
+        # a near-optimal start with a rank-deficient block has V -> 0 in the
+        # null directions, and unchecked full steps would drive the block's
+        # complementarity to machine zero (V^-1 explodes); halving steps
+        # cannot underflow within the step budget.
+        a = 1.0 if not np.isfinite(amax) else min(0.5, 0.99 * amax)
+        if a <= _MIN_STEP:
+            break
+        x = x + a * dx
+        y = y + a * dy
+        s = s + a * ds
+        X = [Xk + a * dXk for Xk, dXk in zip(X, dX)]
+        S = [Sk + a * dSk for Sk, dSk in zip(S, dS)]
+    return x, y, s, X, S
+
+
+def _sdp_mty_iteration(data, x, y, s, X, S, cfg):
+    mu = _sdp_mu(data, x, s, X, S)
+    # predictor (affine)
+    dx, dy, ds, dX, dS, _ = _newton_direction_sdp(data, x, y, s, X, S, 0.0, mu)
+    alpha = _sdp_step_to_neighborhood(data, x, s, X, S, dx, ds, dX, dS,
+                                      cfg, "predictor")
+    if alpha <= _MIN_STEP:
+        return None
+    xp = x + alpha * dx
+    sp = s + alpha * ds
+    yp = y + alpha * dy
+    Xp = [Xk + alpha * dXk for Xk, dXk in zip(X, dX)]
+    Sp = [Sk + alpha * dSk for Sk, dSk in zip(S, dS)]
+    # corrector (centering) at the predictor endpoint
+    mup = _sdp_mu(data, xp, sp, Xp, Sp)
+    dx2, dy2, ds2, dX2, dS2, _ = _newton_direction_sdp(
+        data, xp, yp, sp, Xp, Sp, 1.0, mup)
+    x2 = xp + dx2
+    s2 = sp + ds2
+    y2 = yp + dy2
+    X2 = [Xk + dXk for Xk, dXk in zip(Xp, dX2)]
+    S2 = [Sk + dSk for Sk, dSk in zip(Sp, dS2)]
+    if ((x2.size and np.min(x2) <= 0.0)
+            or (s2.size and np.min(s2) <= 0.0)
+            or not _sdp_in_neighborhood(data, x2, s2, X2, S2, cfg, "corrector")):
+        a2 = _sdp_step_to_neighborhood(data, xp, sp, Xp, Sp,
+                                       dx2, ds2, dX2, dS2, cfg, "corrector")
+        x2 = xp + a2 * dx2
+        s2 = sp + a2 * ds2
+        y2 = yp + a2 * dy2
+        X2 = [Xk + a2 * dXk for Xk, dXk in zip(Xp, dX2)]
+        S2 = [Sk + a2 * dSk for Sk, dSk in zip(Sp, dS2)]
+    return x2, y2, s2, X2, S2, mu
+
+
+def _sdp_mehrotra_iteration(data, x, y, s, X, S, cfg):
+    mu = _sdp_mu(data, x, s, X, S)
+    # affine predictor
+    dxa, dya, dsa, dXa, dSa, normal = _newton_direction_sdp(
+        data, x, y, s, X, S, 0.0, mu)
+    amax = min(_alpha_max(x, dxa), _alpha_max(s, dsa))
+    for Xk, dXk in zip(X, dXa):
+        amax = min(amax, _sdp_alpha_max(Xk, dXk))
+    for Sk, dSk in zip(S, dSa):
+        amax = min(amax, _sdp_alpha_max(Sk, dSk))
+    a_trial = 1.0 if not np.isfinite(amax) else min(1.0, amax)
+    mu_aff = _sdp_mu(data, x + a_trial * dxa, s + a_trial * dsa,
+                     [Xk + a_trial * dXk for Xk, dXk in zip(X, dXa)],
+                     [Sk + a_trial * dSk for Sk, dSk in zip(S, dSa)])
+    sigma = min(max((mu_aff / mu) ** 3, 0.0), 1.0)
+    # corrector with second-order terms, reusing the factorization; the SDP
+    # term is the symmetrized product of the *scaled* affine directions
+    # (dx~_aff = R^{-1} dX_aff R^{-T}, ds~_aff = R^T dS_aff R)
+    r_c_l_extra = -dxa * dsa
+    r_c_sdp_extra = []
+    for k, (Xk, Sk, dXk, dSk) in enumerate(zip(X, S, dXa, dSa)):
+        _, R, _, _, _ = _sdp_nt_scaling(Xk, Sk)
+        dx_t = np.linalg.solve(R, dXk @ np.linalg.inv(R.T))
+        ds_t = R.T @ dSk @ R
+        r_c_sdp_extra.append(-(dx_t @ ds_t + ds_t @ dx_t) / 2.0)
+    dx, dy, ds, dX, dS, _ = _newton_direction_sdp(
+        data, x, y, s, X, S, sigma, mu, normal=normal,
+        r_c_l_extra=r_c_l_extra, r_c_sdp_extra=r_c_sdp_extra)
+    alpha = _sdp_step_to_neighborhood(data, x, s, X, S, dx, ds, dX, dS,
+                                      cfg, "mehrotra")
+    if alpha < 1e-6:  # safeguard (Salahi-Peng-Terlaky): recenter
+        dx, dy, ds, dX, dS, _ = _newton_direction_sdp(
+            data, x, y, s, X, S, 1.0, mu, normal=normal)
+        alpha = _sdp_step_to_neighborhood(data, x, s, X, S, dx, ds, dX, dS,
+                                          cfg, "mehrotra")
+        if alpha < _MIN_STEP:
+            return None
+    return (x + alpha * dx, y + alpha * dy, s + alpha * ds,
+            [Xk + alpha * dXk for Xk, dXk in zip(X, dX)],
+            [Sk + alpha * dSk for Sk, dSk in zip(S, dS)], mu)
+
+
+@dataclass
+class SDPIPMResult:
+    """Result of :func:`feasible_ipm_sdp` (original coordinates; the solver
+    performs no preprocessing, so the caller is expected to scale the data)."""
+
+    x: np.ndarray          # LP part of the primal solution (x >= 0)
+    y: np.ndarray          # dual multipliers
+    s: np.ndarray          # LP part of the dual slacks
+    X: list                # SDP blocks X_k (PSD), one p_k x p_k matrix each
+    S: list                # SDP blocks S_k (PSD)
+    mu: float              # average complementarity
+    status: str            # "optimal" | "no_progress" | "numerical_error"
+                           # | "iter_limit"
+    iterations: int
+    primal_res: float      # ||b - A x - sum A_k svec(X_k)||
+    dual_res: float        # sqrt(||r_d,l||^2 + sum ||r_d,k||_F^2)
+    primal_rel: float      # DIMACS-style scaled residuals
+    dual_rel: float
+    gap_rel: float
+
+
+def feasible_ipm_sdp(A_diag, A_sparse, A_dense, b, c, A_sdp, sdp_sizes, *,
+                     x0=None, y0=None, s0=None, X0=None, S0=None,
+                     direction="mty", neighborhood="wide",
+                     tol_opt=1e-8, tol_feas=1e-8, max_iter=500, row0=0,
+                     gamma=0.5, theta_pred=0.5, theta_corr=0.25,
+                     no_progress_k=20, verbose=False):
+    """Solve the LP with additional SDP blocks (Nesterov-Todd direction).
+
+    min  c^T x + sum_k <C_k, X_k>
+    s.t. A x + sum_k A_k svec(X_k) = b,  x >= 0,  X_k >= 0 (PSD)
+
+    where ``A = [A_diag | A_sparse | A_dense]`` is the LP part as usual,
+    ``c`` holds ``[c_l; svec(C_1); ...; svec(C_K)]``, ``A_sdp`` is a list of
+    dense ``m x n_k`` matrices with ``n_k = p_k (p_k + 1) / 2`` (the
+    isometric svec convention of :func:`_svec`), and ``sdp_sizes`` lists the
+    block sizes ``p_k``.
+
+    **All SDP blocks are treated as dense blocks**: each block contributes
+    the dense columns ``U_k = A_k (R_k ⊗ R_k)``, ``R_k R_k^T = W_k`` (W_k the NT
+    scaling point) to the normal matrix ``A Θ A^T + sum_k U_k U_k^T``, which
+    is handled by the existing dense / product-form (Woodbury) dispatch -- no
+    sparse structure of the SDP data is exploited.
+
+    ``direction`` in {"mty", "mehrotra"}; ``neighborhood`` in {"narrow"
+    (N_2), "wide" (N_-inf)} -- both applied to the cone's complementarity
+    vector ``[x*s; ev(V_1); ...; ev(V_K)]`` whose mean is mu, where
+    ``ev(V_k)`` are the eigenvalues of the NT-scaled point of block k.  The
+    start ``(x0, y0, s0, X0, S0)`` defaults to the infeasible interior point
+    x = s = e, y = 0, X_k = S_k = I (the Newton system carries the
+    infeasibility residuals).  No preprocessing is performed (the data is
+    expected to be reasonably scaled by the caller); the HSD embedding is not
+    extended to the SDP cone.
+    """
+    data = LPData(b, c, A_diag, A_sparse, A_dense, row0,
+                  A_sdp=A_sdp, sdp_sizes=sdp_sizes)
+    if not data.sdp_sizes:
+        raise ValueError("feasible_ipm_sdp requires at least one SDP block "
+                         "(use feasible_ipm for a plain LP)")
+    n_l, K = data.n_l, len(data.sdp_sizes)
+
+    if x0 is None:
+        x = np.ones(n_l)
+    else:
+        x = np.asarray(x0, dtype=float).copy()
+    if s0 is None:
+        s = np.ones(n_l)
+    else:
+        s = np.asarray(s0, dtype=float).copy()
+    if y0 is None:
+        y = np.zeros(data.m)
+    else:
+        y = np.asarray(y0, dtype=float).copy()
+    if X0 is None:
+        X = [np.eye(p) for p in data.sdp_sizes]
+    else:
+        X = [np.asarray(Xk, dtype=float).copy() for Xk in X0]
+    if S0 is None:
+        S = [np.eye(p) for p in data.sdp_sizes]
+    else:
+        S = [np.asarray(Sk, dtype=float).copy() for Sk in S0]
+    if x.shape != (n_l,) or s.shape != (n_l,) or y.shape != (data.m,):
+        raise ValueError("x0/s0/y0 shapes do not match problem dimensions")
+    if len(X) != K or len(S) != K:
+        raise ValueError("X0/S0 must have one matrix per SDP block")
+    for k, (Xk, Sk, p) in enumerate(zip(X, S, data.sdp_sizes)):
+        if Xk.shape != (p, p) or Sk.shape != (p, p):
+            raise ValueError(f"block {k} must be {p} x {p}")
+    if ((x.size and np.min(x) <= 0.0) or (s.size and np.min(s) <= 0.0)):
+        raise ValueError("x0 and s0 must be strictly positive")
+
+    def x_aug():
+        return np.concatenate([x] + [_svec(Xk) for Xk in X])
+
+    def s_aug():
+        return np.concatenate([s] + [_svec(Sk) for Sk in S])
+
+    def residuals():
+        r_p = float(np.linalg.norm(data.b - data.A_matvec(x_aug())))
+        r_d_l = data.c[:n_l] - data.AT_matvec(y)[:n_l] - s
+        r_d = float(np.linalg.norm(r_d_l) ** 2)
+        for k in range(K):
+            r_dk = (_smat(data.c[data.idx_sdp[k]])
+                    - _smat(data.A_sdp[k].T @ y) - S[k])
+            r_d += float(np.linalg.norm(r_dk) ** 2)
+        return r_p, float(np.sqrt(r_d))
+
+    cfg = _Config(direction, neighborhood, tol_opt, tol_feas, max_iter,
+                  gamma, theta_pred, theta_corr, no_progress_k, False)
+    step = _sdp_mty_iteration if direction == "mty" else _sdp_mehrotra_iteration
+    no_progress = 0
+
+    # center the start onto the path (its dual slacks are arbitrary), so the
+    # predictor-corrector loop starts from a well-centered point
+    x, y, s, X, S = _sdp_center(data, x, y, s, X, S, cfg)
+    mu = _sdp_mu(data, x, s, X, S)
+    mu0 = mu
+    prev_gap = None
+    status = "iter_limit"
+    it = 0
+
+    if verbose:
+        _ipm_progress_header(
+            f"Primal-dual IPM with SDP blocks (direction={direction}, "
+            f"neighborhood={neighborhood})", data.m, n_l + data.n_sdp)
+
+    while it < max_iter:
+        r_p, r_d = residuals()
+        r_tot_old = r_p + r_d
+        if verbose:
+            _ipm_progress_line(it, float(data.b @ y), mu,
+                               None if prev_gap is None else mu / prev_gap,
+                               r_p, r_d)
+        if mu <= tol_opt and r_p <= tol_feas and r_d <= tol_feas:
+            status = "optimal"
+            break
+
+        out = step(data, x, y, s, X, S, cfg)
+        if out is None:
+            status = ("optimal"
+                      if _numerically_optimal(mu, r_p, r_d, tol_opt, tol_feas)
+                      else "numerical_error")
+            break
+        x, y, s, X, S, mu_old = out
+
+        mu_new = _sdp_mu(data, x, s, X, S)
+        if not np.isfinite(mu_new) or mu_new < 0.0:
+            status = "numerical_error"
+            break
+        r_p, r_d = residuals()
+        r_tot_new = r_p + r_d
+        # A stall is only declared when *neither* the gap nor the residuals
+        # improve: with the wide neighborhood mu can reach the machine floor
+        # while the primal residual is still converging geometrically, and
+        # the mu-only floor test would stop that healthy convergence.
+        stalled = _no_progress(mu_new, mu_old, mu0) and not (
+            r_tot_new < r_tot_old * (1.0 - _NO_PROGRESS_TOL))
+        if stalled:
+            no_progress += 1
+            if no_progress >= no_progress_k:
+                status = ("optimal"
+                          if _numerically_optimal(mu_new, r_p, r_d,
+                                                  tol_opt, tol_feas)
+                          else "no_progress")
+                break
+        else:
+            no_progress = 0
+        prev_gap = mu
+        mu = mu_new
+        it += 1
+
+    r_p, r_d = residuals()
+    p_rel, d_rel, gap_rel = _scaled_errors(data, x_aug(), y, s_aug())
+    return SDPIPMResult(x=x, y=y, s=s, X=X, S=S, mu=mu, status=status,
+                        iterations=it, primal_res=r_p, dual_res=r_d,
+                        primal_rel=p_rel, dual_rel=d_rel, gap_rel=gap_rel)
+
+
+# ---------------------------------------------------------------------------
+# Homogeneous self-dual embedding for LP + SDP blocks
+# ---------------------------------------------------------------------------
+
+def _hsd_sdp_xs_augmented(data, x, s, X_list, S_list, tau, kappa):
+    """Complementarity vector [x*s; ev(M_1); ...; ev(M_K); tau*kappa] of the
+    embedding (M_k = X_k^{1/2} S_k X_k^{1/2}), whose mean is the embedding's
+    mu = (x.s + sum tr(X S) + tau kappa) / (n_l + sum p_k + 1)."""
+    xs = np.asarray(x * s, dtype=float)
+    for Xk, Sk in zip(X_list, S_list):
+        _, _, _, _, ev = _sdp_nt_scaling(Xk, Sk)
+        xs = np.concatenate([xs, ev])
+    return np.concatenate([xs, [tau * kappa]])
+
+
+def _hsd_sdp_in_neighborhood(data, x, s, X_list, S_list, tau, kappa,
+                             cfg, which):
+    xs = _hsd_sdp_xs_augmented(data, x, s, X_list, S_list, tau, kappa)
+    return _in_neighborhood(xs, np.ones(xs.size), cfg, which)
+
+
+def _hsd_sdp_step_to_neighborhood(data, x, s, X_list, S_list, tau, kappa,
+                                  dx, ds, dX_list, dS_list, dtau, dkappa,
+                                  cfg, which):
+    """Largest alpha <= 1 keeping x, s, tau, kappa positive, every SDP block
+    PSD, and the candidate inside the neighborhood (backtracked by 0.5)."""
+    amax = min(_alpha_max(x, dx), _alpha_max(s, ds))
+    if dtau < 0.0:
+        amax = min(amax, -tau / dtau)
+    if dkappa < 0.0:
+        amax = min(amax, -kappa / dkappa)
+    for Xk, dXk in zip(X_list, dX_list):
+        amax = min(amax, _sdp_alpha_max(Xk, dXk))
+    for Sk, dSk in zip(S_list, dS_list):
+        amax = min(amax, _sdp_alpha_max(Sk, dSk))
+    a = 1.0 if not np.isfinite(amax) else min(amax, 1.0)
+    while a > _MIN_STEP:
+        xn = x + a * dx
+        sn = s + a * ds
+        if ((xn.size and np.min(xn) <= 0.0)
+                or (sn.size and np.min(sn) <= 0.0)
+                or tau + a * dtau <= 0.0 or kappa + a * dkappa <= 0.0):
+            a *= 0.5
+            continue
+        Xn = [Xk + a * dXk for Xk, dXk in zip(X_list, dX_list)]
+        Sn = [Sk + a * dSk for Sk, dSk in zip(S_list, dS_list)]
+        if _hsd_sdp_in_neighborhood(data, xn, sn, Xn, Sn,
+                                    tau + a * dtau, kappa + a * dkappa,
+                                    cfg, which):
+            return a
+        a *= 0.5
+    return 0.0
+
+
+def _hsd_sdp_newton(data, x, y, tau, theta, s, kappa, X_list, S_list,
+                    r_p, r_d_l, r_dk_list, r_g, nu, r_cx, r_ct, sigma, mu):
+    """One Nesterov-Todd Newton step of the homogeneous self-dual embedding
+    for the mixed LP + SDP problem (reduced system).
+
+    The linearized system, in the order [x, y, tau, theta, s, kappa, X_k, S_k]:
+
+        A dx + sum A_k svec(dX_k) - b dtau + r_p dtheta            = R1
+        A^T dy - c dtau + ds + r_d dtheta                          = R2
+        A_k^T dy - C_k dtau + dS_k + smat(r_d,k) dtheta            = R2,k
+        -c^T dx - sum <C_k, dX_k> + b^T dy + r_g dtheta - dkappa   = R3
+        s^T dx + sum <S_k, dX_k> + kappa dtau + x^T ds
+            + sum <X_k, dS_k> + tau dkappa - nu dtheta             = R4
+        S dx + X ds                                                = R5
+        dX_k + W_k dS_k W_k                                        = R_c,k
+        kappa dtau + tau dkappa                                    = R6
+
+    with R_i = -r_i (i = 1..4), R5 = r_cx, R6 = r_ct and, in the NT-scaled
+    space of each block, R_c,k = R_k (sigma mu V_k^{-1} - V_k) R_k^T.  The
+    self-duality identity <S_k,dX_k> + <X_k,dS_k> = <V_k, dx~_k + ds~_k>
+    decouples dtheta.  Eliminating ds, dkappa, dx, dS_k, dX_k leaves a 2x2
+    block system in (dy, dtau) whose (1,1) block is the normal matrix
+    M = A Theta A^T + sum A_k (W_k ⊗ W_k) A_k^T -- the SDP blocks enter as
+    the dense columns U_k = A_k (R_k ⊗ R_k) of _NormalEquation.
+    """
+    n_l = data.n_l
+    K = len(data.sdp_sizes)
+    x_aug = np.concatenate([x] + [_svec(Xk) for Xk in X_list])
+    s_aug = np.concatenate([s] + [_svec(Sk) for Sk in S_list])
+
+    r1 = data.A_matvec(x_aug) - data.b * tau + r_p * theta
+    r2 = np.zeros(data.n)
+    r2[:n_l] = (data.AT_matvec(y)[:n_l] - data.c[:n_l] * tau
+                + s + r_d_l * theta)
+    for k in range(K):
+        r2[data.idx_sdp[k]] = (data.A_sdp[k].T @ y
+                               - data.c[data.idx_sdp[k]] * tau
+                               + _svec(S_list[k])
+                               + _svec(r_dk_list[k]) * theta)
+    r3 = (float(data.b @ y) - float(data.c @ x_aug) + r_g * theta - kappa)
+    r4 = (float(x @ s) + sum(float(np.sum(Xk * Sk))
+                             for Xk, Sk in zip(X_list, S_list))
+          + tau * kappa - nu * theta)
+    R1, R2, R3, R4 = -r1, -r2, -r3, -r4
+    R5 = r_cx
+    R6 = r_ct
+    theta_l = x / s
+
+    # per-block NT scaling and scaled complementarity targets
+    W_list, R_list, V_list, V_inv_list = [], [], [], []
+    U_cols = []
+    rc_tilde = []
+    for k in range(K):
+        p = data.sdp_sizes[k]
+        W, R, V, V_inv, _ = _sdp_nt_scaling(X_list[k], S_list[k])
+        W_list.append(W)
+        R_list.append(R)
+        V_list.append(V)
+        V_inv_list.append(V_inv)
+        U_cols.append(_sdp_u_columns(data.A_sdp[k], R, p))
+        rc_tilde.append(sigma * mu * V_inv - V)
+
+    # dtheta decouples by self-duality:
+    # e^T R5 + sum <V_k, rc~_k> + R6 - nu dtheta = R4
+    dtheta = (float(np.sum(R5[:n_l]))
+              + sum(float(np.sum(Vk * rc_t))
+                    for Vk, rc_t in zip(V_list, rc_tilde))
+              + R6 - R4) / nu
+
+    # reduce to  [ M       alpha ] [dy]     [ry]
+    #            [ beta^T  delta ] [dtau] = [rt]
+    # with  M = A Theta A^T + sum A_k (W_k ⊗ W_k) A_k^T,
+    #       g = A Theta c + sum A_k svec(W_k C_k W_k),
+    #       alpha = -(g + b),  beta = b - g,
+    #       delta = c^T Theta c + sum tr(C_k W_k C_k W_k) + kappa / tau.
+    g = data.A_matvec(np.concatenate(
+        [theta_l * data.c[:n_l], np.zeros(data.n_sdp)]))
+    for k in range(K):
+        Ck = _smat(data.c[data.idx_sdp[k]])
+        g = g + data.A_sdp[k] @ _svec(W_list[k] @ Ck @ W_list[k])
+    alpha = -(g + data.b)
+    beta = data.b - g
+    delta = float(data.c[:n_l] @ (theta_l * data.c[:n_l])) + kappa / tau
+    for k in range(K):
+        Ck = _smat(data.c[data.idx_sdp[k]])
+        delta += float(np.sum(Ck * (W_list[k] @ Ck @ W_list[k])))
+
+    R5x = R5[:n_l] / x
+    th_R5x = theta_l * R5x
+    th_R2 = theta_l * R2[:n_l]
+    th_rd = theta_l * r_d_l
+    h = data.A_matvec(np.concatenate([th_rd, np.zeros(data.n_sdp)]))
+    for k in range(K):
+        h = h + data.A_sdp[k] @ _svec(
+            W_list[k] @ r_dk_list[k] @ W_list[k])
+
+    ry = (R1
+          - data.A_matvec(np.concatenate([th_R5x, np.zeros(data.n_sdp)]))
+          + data.A_matvec(np.concatenate([th_R2, np.zeros(data.n_sdp)])))
+    for k in range(K):
+        R2_t = R_list[k].T @ _smat(R2[data.idx_sdp[k]]) @ R_list[k]
+        ry = ry + data.A_sdp[k] @ _svec(
+            R_list[k] @ (R2_t - rc_tilde[k]) @ R_list[k].T)
+    ry = ry - (h + r_p) * dtheta
+
+    rt = (R3 + R6 / tau + float(data.c[:n_l] @ th_R5x)
+          - float(data.c[:n_l] @ th_R2))
+    for k in range(K):
+        Ck = _smat(data.c[data.idx_sdp[k]])
+        R2_t = R_list[k].T @ _smat(R2[data.idx_sdp[k]]) @ R_list[k]
+        rt += float(np.sum(Ck * (R_list[k] @ (rc_tilde[k] - R2_t)
+                                 @ R_list[k].T)))
+    rt = rt - (r_g - float(data.c[:n_l] @ th_rd)
+               - sum(float(np.sum(_smat(data.c[data.idx_sdp[k]])
+                                  * (W_list[k] @ r_dk_list[k]
+                                     @ W_list[k])))
+                     for k in range(K))) * dtheta
+
+    # Schur complement on M (one factorization, two refined solves)
+    normal = _NormalEquation(data, theta_l,
+                             u_extra=np.hstack(U_cols) if K else None)
+
+    def m_solve(rhs_vec):
+        out = normal.solve(rhs_vec)
+        Mout = data.A_matvec(np.concatenate(
+            [theta_l * data.AT_matvec(out)[:n_l], np.zeros(data.n_sdp)]))
+        for k in range(K):
+            Mout = Mout + data.A_sdp[k] @ _svec(
+                W_list[k] @ _smat(data.A_sdp[k].T @ out) @ W_list[k])
+        res = rhs_vec - Mout
+        if float(np.linalg.norm(res)) > 1e-12 * (1.0 + float(np.linalg.norm(rhs_vec))):
+            out = out + normal.solve(res)
+        return out
+
+    u = m_solve(alpha)
+    v = m_solve(ry)
+    btu = float(beta @ u)
+    sigma_schur = delta - btu
+    scale = max(abs(delta), abs(btu), 1.0)
+    if not np.isfinite(sigma_schur) or abs(sigma_schur) <= 1e-12 * scale:
+        sigma_schur = (1.0 if sigma_schur >= 0.0 else -1.0) * 1e-12 * scale
+    dtau = (rt - float(beta @ v)) / sigma_schur
+    dy = v - dtau * u
+
+    # back-substitute the eliminated variables
+    ds = R2[:n_l] - data.AT_matvec(dy)[:n_l] + data.c[:n_l] * dtau \
+        - r_d_l * dtheta
+    dx = (R5[:n_l] - x * ds) / s
+    dS_list, dX_list = [], []
+    for k in range(K):
+        p = data.sdp_sizes[k]
+        dSk = (_smat(R2[data.idx_sdp[k]]) - _smat(data.A_sdp[k].T @ dy)
+               + _smat(data.c[data.idx_sdp[k]]) * dtau
+               - r_dk_list[k] * dtheta)
+        ds_t = (R_list[k].T @ _smat(R2[data.idx_sdp[k]]) @ R_list[k]
+                - R_list[k].T @ _smat(data.A_sdp[k].T @ dy) @ R_list[k]
+                + R_list[k].T @ _smat(data.c[data.idx_sdp[k]]) @ R_list[k]
+                * dtau
+                - R_list[k].T @ r_dk_list[k] @ R_list[k] * dtheta)
+        dx_t = rc_tilde[k] - ds_t
+        dx_t = (dx_t + dx_t.T) / 2.0
+        dXk = R_list[k] @ dx_t @ R_list[k].T
+        dS_list.append(dSk)
+        dX_list.append(dXk)
+    dkappa = (R6 - kappa * dtau) / tau
+    return dx, dy, dtau, dtheta, ds, dS_list, dX_list, dkappa
+
+
+def _embedding_sdp(A_diag, A_sparse, A_dense, b, c, A_sdp, sdp_sizes, *,
+                   target_mu=None, neighborhood="wide",
+                   tol_opt=1e-8, tol_feas=1e-8, max_iter=500, row0=0,
+                   gamma=0.5, theta_pred=0.5, theta_corr=0.25,
+                   no_progress_k=20, verbose=False):
+    """Homogeneous self-dual embedding for the LP with SDP blocks (mty).
+
+    Finds a feasible point with duality gap <= ``target_mu`` (Phase-I mode),
+    or runs toward optimality / an infeasibility certificate.  All SDP blocks
+    are treated as dense blocks (see :func:`feasible_ipm_sdp`); the NT
+    scaling of each block enters the reduced self-dual system through the
+    dense columns ``U_k = A_k (R_k ⊗ R_k)``.  No preprocessing is performed.
+    """
+    data = LPData(b, c, A_diag, A_sparse, A_dense, row0,
+                  A_sdp=A_sdp, sdp_sizes=sdp_sizes)
+    if not data.sdp_sizes:
+        raise ValueError("_embedding_sdp requires at least one SDP block")
+    n_l, K = data.n_l, len(data.sdp_sizes)
+    dim = n_l + sum(data.sdp_sizes)
+
+    # interior starting point (by construction)
+    x = np.ones(n_l)
+    s = np.ones(n_l)
+    y = np.zeros(data.m)
+    tau = 1.0
+    theta = 1.0
+    kappa = 1.0
+    X = [np.eye(p) for p in data.sdp_sizes]
+    S = [np.eye(p) for p in data.sdp_sizes]
+    r_p = (data.b * tau
+           - data.A_matvec(np.concatenate([x] + [_svec(Xk) for Xk in X])))
+    r_d_l = data.c[:n_l] * tau - data.AT_matvec(y)[:n_l] - s
+    r_dk = [_smat(data.c[data.idx_sdp[k]]) * tau
+            - _smat(data.A_sdp[k].T @ y) - S[k] for k in range(K)]
+    r_g = (float(data.c[:n_l] @ x)
+           + sum(float(np.sum(_smat(data.c[data.idx_sdp[k]]) * X[k]))
+                 for k in range(K))
+           - float(data.b @ y) + kappa)
+    nu = (float(x @ s)
+          + sum(float(np.sum(Xk * Sk)) for Xk, Sk in zip(X, S))
+          + tau * kappa)
+
+    def x_aug():
+        return np.concatenate([x] + [_svec(Xk) for Xk in X])
+
+    def s_aug():
+        return np.concatenate([s] + [_svec(Sk) for Sk in S])
+
+    def extracted_residuals():
+        if tau <= 0.0:
+            return np.inf, np.inf
+        r_p_e = float(np.linalg.norm(data.b - data.A_matvec(x_aug()) / tau))
+        r_d_e = float(np.linalg.norm(
+            data.c[:n_l] - data.AT_matvec(y)[:n_l] / tau - s / tau) ** 2)
+        for k in range(K):
+            r_dk_e = (_smat(data.c[data.idx_sdp[k]])
+                      - _smat(data.A_sdp[k].T @ y) / tau - S[k] / tau)
+            r_d_e += float(np.linalg.norm(r_dk_e) ** 2)
+        return r_p_e, float(np.sqrt(r_d_e))
+
+    mu = (float(x @ s) + sum(float(np.sum(Xk * Sk))
+                             for Xk, Sk in zip(X, S)) + tau * kappa) / (dim + 1)
+    mu0 = mu
+    prev_gap = None
+    status = "iter_limit"
+    it = 0
+    tau_min = 1e-8
+
+    cfg = _Config("mty", neighborhood, tol_opt, tol_feas, max_iter,
+                  gamma, theta_pred, theta_corr, no_progress_k, False)
+    no_progress = 0
+
+    if verbose:
+        _ipm_progress_header(
+            f"Homogeneous self-dual IPM with SDP blocks "
+            f"(neighborhood={neighborhood})", data.m, n_l + data.n_sdp)
+
+    while it < max_iter:
+        p_res, d_res = extracted_residuals()
+        gap = None
+        if tau > tau_min:
+            gap = (float(x @ s)
+                   + sum(float(np.sum(Xk * Sk)) for Xk, Sk in zip(X, S))) \
+                / (tau * tau * dim)
+            if verbose:
+                _ipm_progress_line(it, float(data.b @ (y / tau)), gap,
+                                   None if prev_gap is None else gap / prev_gap,
+                                   p_res, d_res)
+            if (target_mu is not None and p_res <= tol_feas
+                    and d_res <= tol_feas and gap <= target_mu):
+                status = "feasible_point"
+                break
+            if gap <= tol_opt and p_res <= tol_feas and d_res <= tol_feas:
+                status = "optimal"
+                break
+        else:
+            # tau -> 0: Farkas infeasibility/unboundedness rays
+            if mu <= tol_opt or theta <= tau_min:
+                dual_ray = (float(data.b @ y) > tol_feas
+                            and np.all(data.AT_matvec(y)[:n_l] <= tol_feas)
+                            and all(np.linalg.eigvalsh(
+                                _smat(data.A_sdp[k].T @ y))[0]
+                                    <= tol_feas for k in range(K)))
+                primal_ray = (float(data.c @ x_aug()) < -tol_feas
+                              and float(np.linalg.norm(
+                                  data.A_matvec(x_aug()))) <= tol_feas)
+                if primal_ray:
+                    status = "dual_infeasible"
+                elif dual_ray:
+                    status = "primal_infeasible"
+                else:
+                    status = "primal_infeasible"
+                break
+
+        # predictor (affine)
+        dx, dy, dtau, dtheta, ds, dS, dX, dkappa = _hsd_sdp_newton(
+            data, x, y, tau, theta, s, kappa, X, S,
+            r_p, r_d_l, r_dk, r_g, nu, -(x * s), -(tau * kappa), 0.0, mu)
+        alpha = _hsd_sdp_step_to_neighborhood(
+            data, x, s, X, S, tau, kappa, dx, ds, dX, dS, dtau, dkappa,
+            cfg, "predictor")
+        if alpha <= _MIN_STEP:
+            status = ("optimal"
+                      if tau > tau_min and _numerically_optimal(
+                          gap, p_res, d_res, tol_opt, tol_feas)
+                      else "numerical_error")
+            break
+        xp = x + alpha * dx
+        yp = y + alpha * dy
+        taup = tau + alpha * dtau
+        thetap = theta + alpha * dtheta
+        sp = s + alpha * ds
+        kappap = kappa + alpha * dkappa
+        Xp = [Xk + alpha * dXk for Xk, dXk in zip(X, dX)]
+        Sp = [Sk + alpha * dSk for Sk, dSk in zip(S, dS)]
+
+        # corrector (centering) at the predictor endpoint
+        mup = (float(xp @ sp)
+               + sum(float(np.sum(Xk * Sk)) for Xk, Sk in zip(Xp, Sp))
+               + taup * kappap) / (dim + 1)
+        dx2, dy2, dtau2, dtheta2, ds2, dS2, dX2, dkappa2 = _hsd_sdp_newton(
+            data, xp, yp, taup, thetap, sp, kappap, Xp, Sp,
+            r_p, r_d_l, r_dk, r_g, nu, mup - xp * sp, mup - taup * kappap,
+            1.0, mup)
+        x2 = xp + dx2
+        y2 = yp + dy2
+        tau2 = taup + dtau2
+        theta2 = thetap + dtheta2
+        s2 = sp + ds2
+        kappa2 = kappap + dkappa2
+        X2 = [Xk + dXk for Xk, dXk in zip(Xp, dX2)]
+        S2 = [Sk + dSk for Sk, dSk in zip(Sp, dS2)]
+        if ((x2.size and np.min(x2) <= 0.0)
+                or (s2.size and np.min(s2) <= 0.0) or tau2 <= 0.0
+                or kappa2 <= 0.0
+                or not _hsd_sdp_in_neighborhood(data, x2, s2, X2, S2,
+                                                tau2, kappa2, cfg,
+                                                "corrector")):
+            a2 = _hsd_sdp_step_to_neighborhood(
+                data, xp, sp, Xp, Sp, taup, kappap,
+                dx2, ds2, dX2, dS2, dtau2, dkappa2, cfg, "corrector")
+            x2 = xp + a2 * dx2
+            y2 = yp + a2 * dy2
+            tau2 = taup + a2 * dtau2
+            theta2 = thetap + a2 * dtheta2
+            s2 = sp + a2 * ds2
+            kappa2 = kappap + a2 * dkappa2
+            X2 = [Xk + a2 * dXk for Xk, dXk in zip(Xp, dX2)]
+            S2 = [Sk + a2 * dSk for Sk, dSk in zip(Sp, dS2)]
+        mu_old = mu
+        x, y, tau, theta, s, kappa, X, S = \
+            x2, y2, tau2, theta2, s2, kappa2, X2, S2
+
+        mu_new = (float(x @ s)
+                  + sum(float(np.sum(Xk * Sk)) for Xk, Sk in zip(X, S))
+                  + tau * kappa) / (dim + 1)
+        if not np.isfinite(mu_new) or mu_new < 0.0:
+            status = "numerical_error"
+            break
+        if _no_progress(mu_new, mu_old, mu0):
+            no_progress += 1
+            if no_progress >= no_progress_k:
+                p_res, d_res = extracted_residuals()
+                gap_check = (float(x @ s)
+                             + sum(float(np.sum(Xk * Sk))
+                                   for Xk, Sk in zip(X, S))) / (tau * tau * dim) \
+                    if tau > tau_min else np.inf
+                status = ("optimal"
+                          if tau > tau_min and _numerically_optimal(
+                              gap_check, p_res, d_res, tol_opt, tol_feas)
+                          else "no_progress")
+                break
+        else:
+            no_progress = 0
+        if gap is not None:
+            prev_gap = gap
+        mu = mu_new
+        it += 1
+
+    if tau > tau_min:
+        p_res, d_res = extracted_residuals()
+        gap = (float(x @ s)
+               + sum(float(np.sum(Xk * Sk)) for Xk, Sk in zip(X, S))) \
+            / (tau * tau * dim)
+        x_e, y_e, s_e = x / tau, y / tau, s / tau
+        X_e = [Xk / tau for Xk in X]
+        S_e = [Sk / tau for Sk in S]
+        p_rel, d_rel, gap_rel = _scaled_errors(data, x_aug() / tau, y_e,
+                                               s_aug() / tau)
+        return EmbeddingResult(x=x_e, y=y_e, s=s_e, mu=gap,
+                               status=status, iterations=it, tau=tau,
+                               theta=theta, primal_res=p_res, dual_res=d_res,
+                               primal_rel=p_rel, dual_rel=d_rel,
+                               gap_rel=gap_rel, X=X_e, S=S_e)
+    return EmbeddingResult(x=None, y=None, s=None, mu=mu, status=status,
+                           iterations=it, tau=tau, theta=theta,
+                           primal_res=np.inf, dual_res=np.inf,
+                           primal_rel=np.inf, dual_rel=np.inf,
+                           gap_rel=np.inf)

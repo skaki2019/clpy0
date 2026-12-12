@@ -4,8 +4,14 @@ import numpy as np
 from scipy import sparse, optimize
 
 from lp_solver import (feasible_ipm, embedding_ipm, LPData, logdet_ipm,
-                       _logdet_levels, _logdet_mu, _logdet_center,
-                       _logdet_in_neighborhood, _preprocess)
+                       feasible_ipm_sdp, _logdet_levels, _logdet_mu,
+                       _logdet_center, _logdet_in_neighborhood, _preprocess,
+                       _svec, _smat, _sdp_nt_scaling, _sdp_mu)
+
+try:
+    import cvxpy as _cp
+except ImportError:  # pragma: no cover - SDP reference tests skipped
+    _cp = None
 
 
 def _linprog_ref(c, A_eq, b_eq):
@@ -407,6 +413,301 @@ def test_logdet_phase1_handoff():
     print("logdet_phase1_handoff OK")
 
 
+# ---------------------------------------------------------------------------
+# SDP blocks (feasible_ipm_sdp): LP + semidefinite cone blocks, NT direction
+# ---------------------------------------------------------------------------
+
+def _centered_sdp_problem(m, n_l, sizes, seed):
+    """Random mixed LP + SDP instance whose default interior start
+    (x = e, X = I) is feasible, with positive c and PSD C (bounded below)."""
+    rng = np.random.default_rng(seed)
+    c_l = rng.uniform(0.5, 3.0, size=n_l)
+    A_l = sparse.random(m, n_l, density=0.4, random_state=rng, format="csr")
+    A_l.data = rng.uniform(0.5, 2.0, size=A_l.data.size)
+    A_sdp, C_list = [], []
+    b = np.asarray(A_l @ np.ones(n_l)).ravel()
+    for p in sizes:
+        nk = p * (p + 1) // 2
+        Ak = rng.standard_normal((m, nk))
+        Ck = rng.standard_normal((p, p))
+        Ck = (Ck + Ck.T) / 2
+        Ck = Ck @ Ck.T + 0.5 * np.eye(p)      # PSD C
+        A_sdp.append(Ak)
+        C_list.append(Ck)
+        b += Ak @ _svec(np.eye(p))            # X = I feasible
+    c = np.concatenate([c_l] + [_svec(Ck) for Ck in C_list])
+    return A_l, A_sdp, b, c, C_list
+
+
+def _cvxpy_sdp_ref(m, n_l, sizes, A_l, A_sdp, b, c_l, C_list):
+    x = _cp.Variable(n_l, nonneg=True)
+    Xs = [_cp.Variable((p, p), PSD=True) for p in sizes]
+    cons = []
+    for i in range(m):
+        expr = A_l[i] @ x
+        for Ak, Xk in zip(A_sdp, Xs):
+            expr = expr + _cp.trace(_smat(Ak[i]) @ Xk)
+        cons.append(expr == b[i])
+    obj = _cp.Minimize(c_l @ x + sum(_cp.trace(Ck @ Xk)
+                                     for Ck, Xk in zip(C_list, Xs)))
+    prob = _cp.Problem(obj, cons)
+    prob.solve(solver=_cp.CLARABEL)
+    return prob.value
+
+
+def _sdp_objective(c, r):
+    return float(c @ np.concatenate([r.x] + [_svec(Xk) for Xk in r.X]))
+
+
+def test_sdp_svec_roundtrip():
+    rng = np.random.default_rng(3)
+    for p in (1, 2, 3, 5):
+        M = rng.standard_normal((p, p))
+        M = (M + M.T) / 2
+        assert np.allclose(_smat(_svec(M)), M)
+        N = rng.standard_normal((p, p))
+        N = (N + N.T) / 2
+        assert np.isclose(_svec(M) @ _svec(N), np.sum(M * N))  # isometry
+    print("sdp_svec_roundtrip OK")
+
+
+def test_sdp_nt_scaling_identities():
+    rng = np.random.default_rng(3)
+    for _ in range(4):
+        M = rng.standard_normal((3, 3))
+        N = rng.standard_normal((3, 3))
+        X = M @ M.T + 0.5 * np.eye(3)
+        S = N @ N.T + 0.5 * np.eye(3)
+        W, R, V, V_inv, ev = _sdp_nt_scaling(X, S)
+        assert np.allclose(W @ S @ W, X, atol=1e-9)     # NT defining relation
+        assert np.allclose(W, R @ R.T, atol=1e-12)
+        # the scaled point is congruent to both sides
+        assert np.allclose(R.T @ S @ R, np.linalg.solve(R, X @ np.linalg.inv(R.T)),
+                           atol=1e-7)
+        # mu-scale spectrum: eigenvalues of X^{1/2} S X^{1/2} (= eig(S X))
+        L = np.linalg.cholesky(X)
+        assert np.allclose(ev, np.linalg.eigvalsh(L.T @ S @ L), atol=1e-9)
+        assert np.allclose(V @ V_inv, np.eye(3), atol=1e-9)
+        # at the centered pair X S = mu I, the spectrum is mu I
+        mu = 0.7
+        Sc = mu * np.linalg.inv(X)
+        _, _, _, _, evc = _sdp_nt_scaling(X, Sc)
+        assert np.allclose(evc, mu * np.ones(3), atol=1e-9)
+    print("sdp_nt_scaling_identities OK")
+
+
+def test_sdp_identity_closed_form():
+    # pure SDP with A_k = I: X = B is forced; the solution is X = B, S = 0,
+    # y = svec(C)
+    p = 3
+    B = np.array([[2.0, 0.3, 0.0], [0.3, 1.5, 0.2], [0.0, 0.2, 1.0]])
+    C = np.array([[1.0, 0.5, -0.2], [0.5, 2.0, 0.1], [-0.2, 0.1, 0.5]])
+    r = feasible_ipm_sdp(None, None, None, _svec(B), _svec(C), np.eye(6), [3])
+    assert r.status == "optimal", r.status
+    assert np.allclose(r.X[0], B, atol=1e-6)
+    assert np.allclose(r.y, _svec(C), atol=1e-6)
+    assert np.max(np.abs(r.S[0])) <= 1e-6
+    assert r.mu <= 1e-7
+    print("sdp_identity_closed_form OK")
+
+
+def test_sdp_trace_closed_form():
+    # min <diag(1,2,3), X> s.t. tr(X) = 1: X -> e1 e1^T, objective -> 1
+    A1 = _svec(np.eye(3)).reshape(1, -1)
+    C = np.diag([1.0, 2.0, 3.0])
+    r = feasible_ipm_sdp(None, None, None, np.array([1.0]), _svec(C), A1, [3])
+    assert r.status == "optimal", r.status
+    X = r.X[0]
+    assert abs(np.trace(X) - 1.0) <= 1e-6
+    assert abs(np.sum(C * X) - 1.0) <= 1e-5
+    assert np.linalg.eigvalsh(X)[0] >= -1e-7
+    assert np.allclose(X[0, 0], 1.0, atol=1e-4)
+    assert np.max(np.abs(X[1:, 1:])) <= 1e-4
+    print("sdp_trace_closed_form OK")
+
+
+def test_sdp_mixed_decoupled():
+    # LP part diagonal (x = b_l forced) and SDP block identity (X = B forced):
+    # x = b_l, X = B, s = 0, S = 0, y = [c_l; svec(C)]
+    n_l = 4
+    b_l = np.array([1.0, 2.0, 3.0, 4.0])
+    c_l = np.array([-1.0, 1.0, 2.0, -0.5])
+    B = np.array([[1.5, 0.2], [0.2, 0.8]])
+    C = np.array([[0.5, -0.1], [-0.1, 1.0]])
+    r = feasible_ipm_sdp(
+        A_diag=np.ones(n_l), A_sparse=None, A_dense=None,
+        b=np.concatenate([b_l, _svec(B)]),
+        c=np.concatenate([c_l, _svec(C)]),
+        A_sdp=np.vstack([np.zeros((n_l, 3)), np.eye(3)]), sdp_sizes=[2])
+    assert r.status == "optimal", r.status
+    assert np.allclose(r.x, b_l, atol=1e-6)
+    assert np.allclose(r.X[0], B, atol=1e-6)
+    assert np.max(np.abs(r.s)) <= 1e-6
+    assert np.max(np.abs(r.S[0])) <= 1e-6
+    print("sdp_mixed_decoupled OK")
+
+
+def test_sdp_random_vs_cvxpy():
+    if _cp is None:
+        print("sdp_random_vs_cvxpy SKIPPED (cvxpy not installed)")
+        return
+    m, n_l, sizes = 10, 12, [2, 3]
+    for seed in (0, 1, 2):
+        A_l, A_sdp, b, c, C_list = _centered_sdp_problem(m, n_l, sizes, seed)
+        f_ref = _cvxpy_sdp_ref(m, n_l, sizes, A_l, A_sdp, b, c[:n_l], C_list)
+        r = feasible_ipm_sdp(None, A_l, None, b, c, A_sdp, sizes)
+        assert r.status == "optimal", (r.status, seed)
+        obj = _sdp_objective(c, r)
+        assert abs(obj - f_ref) <= 1e-4, (obj, f_ref, seed)
+        # KKT: Ax = b, A^T y + s = c (augmented), x s -> 0, X S -> 0, PSD
+        data = LPData(b, c, None, A_l, None, A_sdp=A_sdp, sdp_sizes=sizes)
+        xa = np.concatenate([r.x] + [_svec(Xk) for Xk in r.X])
+        sa = np.concatenate([r.s] + [_svec(Sk) for Sk in r.S])
+        assert np.linalg.norm(b - data.A_matvec(xa)) <= 1e-6
+        assert np.linalg.norm(c - data.AT_matvec(r.y) - sa) <= 1e-6
+        assert np.max(r.x * r.s) <= 1e-6
+        for Xk, Sk in zip(r.X, r.S):
+            assert np.linalg.eigvalsh(Xk)[0] >= -1e-7
+            assert np.linalg.eigvalsh(Sk)[0] >= -1e-7
+            L = np.linalg.cholesky(Xk)
+            assert np.max(np.linalg.eigvalsh(L.T @ Sk @ L)) <= 1e-6
+    print("sdp_random_vs_cvxpy OK")
+
+
+def test_sdp_robustness():
+    m, n_l, sizes = 10, 12, [2, 3]
+    A_l, A_sdp, b, c, C_list = _centered_sdp_problem(m, n_l, sizes, 5)
+    # mehrotra / narrow also converges on the centered-feasible instance
+    r = feasible_ipm_sdp(None, A_l, None, b, c, A_sdp, sizes,
+                         direction="mehrotra", neighborhood="narrow")
+    assert r.status == "optimal", r.status
+    # multi-block instance
+    A_l2, A_sdp2, b2, c2, C2 = _centered_sdp_problem(12, 8, [2, 2, 4], 6)
+    r2 = feasible_ipm_sdp(None, A_l2, None, b2, c2, A_sdp2, [2, 2, 4])
+    assert r2.status == "optimal", r2.status
+    assert len(r2.X) == 3 and all(Xk.shape == (p, p)
+                                  for Xk, p in zip(r2.X, [2, 2, 4]))
+    # no NaNs; verbose runs without error
+    assert not np.any(np.isnan(r.x)) and not np.any(np.isnan(r.X[0]))
+    r3 = feasible_ipm_sdp(None, A_l, None, b, c, A_sdp, sizes, verbose=True)
+    assert r3.status == "optimal"
+    # max_iter honored
+    r4 = feasible_ipm_sdp(None, A_l, None, b, c, A_sdp, sizes, max_iter=2)
+    assert r4.iterations <= 2 and r4.status in ("optimal", "iter_limit")
+    # input validation
+    try:
+        feasible_ipm_sdp(None, A_l, None, b, c, A_sdp, [2, 4])  # size mismatch
+        raise AssertionError("expected ValueError for bad sdp_sizes")
+    except ValueError:
+        pass
+    print("sdp_robustness OK")
+
+
+def test_sdp_embedding_feasible_point():
+    # embedding_ipm with SDP blocks in target_mu mode: a feasible point with
+    # a positive gap, extracted with small residuals and PSD blocks
+    m, n_l, sizes = 10, 12, [2, 3]
+    A_l, A_sdp, b, c, C_list = _centered_sdp_problem(m, n_l, sizes, 0)
+    e = embedding_ipm(None, A_l, None, b, c, target_mu=1.0, preprocess=False,
+                      A_sdp=A_sdp, sdp_sizes=sizes)
+    assert e.status == "feasible_point", e.status
+    assert e.mu >= 0.0
+    data = LPData(b, c, None, A_l, None, A_sdp=A_sdp, sdp_sizes=sizes)
+    xa = np.concatenate([e.x] + [_svec(Xk) for Xk in e.X])
+    sa = np.concatenate([e.s] + [_svec(Sk) for Sk in e.S])
+    assert np.linalg.norm(b - data.A_matvec(xa)) <= 1e-5
+    assert np.linalg.norm(c - data.AT_matvec(e.y) - sa) <= 1e-5
+    assert len(e.X) == 2 and len(e.S) == 2
+    for Xk, Sk, p in zip(e.X, e.S, sizes):
+        assert Xk.shape == (p, p) and Sk.shape == (p, p)
+        assert np.linalg.eigvalsh(Xk)[0] >= -1e-8
+        assert np.linalg.eigvalsh(Sk)[0] >= -1e-8
+    print("sdp_embedding_feasible_point OK")
+
+
+def test_sdp_two_phase_pipeline():
+    if _cp is None:
+        print("sdp_two_phase_pipeline SKIPPED (cvxpy not installed)")
+        return
+    # embedding (Phase I) -> feasible_ipm with SDP blocks (Phase II), the
+    # conic analog of the LP two-phase pipeline
+    m, n_l, sizes = 10, 12, [2, 3]
+    A_l, A_sdp, b, c, C_list = _centered_sdp_problem(m, n_l, sizes, 0)
+    f_ref = _cvxpy_sdp_ref(m, n_l, sizes, A_l, A_sdp, b, c[:n_l], C_list)
+    e = embedding_ipm(None, A_l, None, b, c, target_mu=1.0, preprocess=False,
+                      A_sdp=A_sdp, sdp_sizes=sizes)
+    assert e.status == "feasible_point", e.status
+    r = feasible_ipm(None, A_l, None, b, c, e.x, e.y, e.s, preprocess=False,
+                     A_sdp=A_sdp, sdp_sizes=sizes, X0=e.X, S0=e.S)
+    assert r.status == "optimal", r.status
+    obj = _sdp_objective(c, r)
+    assert abs(obj - f_ref) <= 1e-4, (obj, f_ref)
+    # the embedding alone also drives to optimality
+    e2 = embedding_ipm(None, A_l, None, b, c, preprocess=False,
+                       A_sdp=A_sdp, sdp_sizes=sizes)
+    assert e2.status == "optimal", e2.status
+    xa = np.concatenate([e2.x] + [_svec(Xk) for Xk in e2.X])
+    assert abs(float(c @ xa) - f_ref) <= 1e-4
+    print("sdp_two_phase_pipeline OK")
+
+
+def test_sdp_embedding_closed_form():
+    # pure SDP with A_k = I through the embedding: the feasible point has
+    # X = B and y = svec(C)
+    p = 3
+    B = np.array([[2.0, 0.3, 0.0], [0.3, 1.5, 0.2], [0.0, 0.2, 1.0]])
+    C = np.array([[1.0, 0.5, -0.2], [0.5, 2.0, 0.1], [-0.2, 0.1, 0.5]])
+    e = embedding_ipm(None, None, None, _svec(B), _svec(C), target_mu=1.0,
+                      preprocess=False, A_sdp=np.eye(6), sdp_sizes=[3])
+    assert e.status == "feasible_point", e.status
+    assert np.allclose(e.X[0], B, atol=1e-5)
+    assert np.allclose(e.y, _svec(C), atol=1e-5)
+    assert np.max(np.abs(e.S[0])) <= 1e-5
+    print("sdp_embedding_closed_form OK")
+
+
+def test_sdp_embedding_infeasible():
+    # contradictory rows terminate with a well-defined status (never hangs)
+    A_l = sparse.csr_matrix(np.array([[1.0, 1.0], [1.0, 1.0]]))
+    A_sdp = [np.zeros((2, 3))]
+    b = np.array([1.0, 2.0])
+    c = np.concatenate([np.ones(2), _svec(np.eye(2))])
+    e = embedding_ipm(None, A_l, None, b, c, preprocess=False,
+                      A_sdp=A_sdp, sdp_sizes=[2], max_iter=300)
+    assert e.status in ("primal_infeasible", "dual_infeasible", "no_progress",
+                        "iter_limit", "numerical_error"), e.status
+    print("sdp_embedding_infeasible OK ->", e.status)
+
+
+def test_sdp_embedding_validation():
+    A_l = sparse.csr_matrix(np.array([[1.0, 1.0], [1.0, 1.0]]))
+    A_sdp = [np.zeros((2, 3))]
+    b = np.array([1.0, 2.0])
+    c = np.concatenate([np.ones(2), _svec(np.eye(2))])
+    # preprocessing is not defined on the svec'd columns
+    try:
+        embedding_ipm(None, A_l, None, b, c, preprocess=True,
+                      A_sdp=A_sdp, sdp_sizes=[2])
+        raise AssertionError("expected ValueError for preprocess=True")
+    except ValueError:
+        pass
+    # only mty is implemented for the SDP embedding
+    try:
+        embedding_ipm(None, A_l, None, b, c, direction="mehrotra",
+                      A_sdp=A_sdp, sdp_sizes=[2])
+        raise AssertionError("expected ValueError for direction='mehrotra'")
+    except ValueError:
+        pass
+    # feasible_ipm with SDP blocks requires the SDP start
+    try:
+        feasible_ipm(None, A_l, None, b, c, np.ones(2), np.zeros(2),
+                     np.ones(2), A_sdp=A_sdp, sdp_sizes=[2])
+        raise AssertionError("expected ValueError for missing X0/S0")
+    except ValueError:
+        pass
+    print("sdp_embedding_validation OK")
+
+
 if __name__ == "__main__":
     test_diagonal_only()
     test_sparse_only()
@@ -424,4 +725,16 @@ if __name__ == "__main__":
     test_logdet_infeasible_terminates()
     test_logdet_robustness()
     test_logdet_phase1_handoff()
+    test_sdp_svec_roundtrip()
+    test_sdp_nt_scaling_identities()
+    test_sdp_identity_closed_form()
+    test_sdp_trace_closed_form()
+    test_sdp_mixed_decoupled()
+    test_sdp_random_vs_cvxpy()
+    test_sdp_robustness()
+    test_sdp_embedding_feasible_point()
+    test_sdp_two_phase_pipeline()
+    test_sdp_embedding_closed_form()
+    test_sdp_embedding_infeasible()
+    test_sdp_embedding_validation()
     print("\nAll tests passed.")
