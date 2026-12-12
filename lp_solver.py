@@ -1,6 +1,6 @@
 """Primal-dual interior-point solvers for linear programming.
 
-Implements the two solvers specified in ``LP.md``:
+Implements the solvers specified in ``LP.md`` and ``LP_logdet.md``:
 
 * :func:`feasible_ipm`  -- given-start primal-dual IPM (Nesterov-Todd direction,
   Mizuno-Todd-Ye / safeguarded Mehrotra predictor-corrector, narrow or wide
@@ -9,6 +9,13 @@ Implements the two solvers specified in ``LP.md``:
 * :func:`embedding_ipm` -- homogeneous self-dual (primal-dual) embedding
   (Ye-Todd-Mizuno); finds a feasible point with a prescribed duality gap mu > 0,
   then can continue to optimality or report infeasibility/unboundedness.
+* :func:`logdet_ipm`    -- the LP with weighted log terms in the objective,
+  ``min c^T x - sum d_j log x_j s.t. Ax = b, x >= 0``, solved by the layered
+  long-step path-following algorithm of Tsuchiya & Xia (2007) specialized to
+  LP (N_i = 1, NT direction): a Phase-I feasible point on the ordinary central
+  path above the largest weight (via ``embedding_ipm``), layer-by-layer
+  target-following along the extended central path, and a final ordinary-IPM
+  phase on the unweighted coordinates.
 
 The constraint matrix ``A`` is supplied pre-partitioned into three column blocks:
 diagonal (a 1-D array of diagonal values), sparse (CSR) and dense (2-D array).
@@ -20,7 +27,7 @@ sparse Cholesky; otherwise ``scipy.sparse.linalg.splu`` (LU) is used as fallback
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from scipy import sparse
@@ -37,8 +44,10 @@ __all__ = [
     "NumericalError",
     "IPMResult",
     "EmbeddingResult",
+    "LogdetResult",
     "feasible_ipm",
     "embedding_ipm",
+    "logdet_ipm",
 ]
 
 
@@ -58,8 +67,12 @@ class IPMResult:
     mu: float
     status: str            # "optimal" | "no_progress" | "numerical_error" | "iter_limit"
     iterations: int
-    primal_res: float
+    primal_res: float      # raw residuals (original coordinates)
     dual_res: float
+    primal_rel: float      # DIMACS-style scaled residuals (relative to data scale)
+    dual_rel: float
+    gap_rel: float
+    polished: bool = False  # True when basis-identification crossover was applied
 
 
 @dataclass
@@ -74,14 +87,48 @@ class EmbeddingResult:
     iterations: int
     tau: float
     theta: float
-    primal_res: float
+    primal_res: float      # raw residuals (original coordinates)
     dual_res: float
+    primal_rel: float      # DIMACS-style scaled residuals (relative to data scale)
+    dual_rel: float
+    gap_rel: float
+    polished: bool = False  # True when basis-identification crossover was applied
 
     def to_feasible_start(self):
         """Return (x0, y0, s0) usable as the start of :func:`feasible_ipm`."""
         if self.x is None or self.status not in ("feasible_point", "optimal"):
             raise ValueError(f"no feasible point available (status={self.status!r})")
         return self.x, self.y, self.s
+
+
+@dataclass
+class LogdetResult:
+    """Result of :func:`logdet_ipm` (all quantities in original coordinates).
+
+    ``x`` is ``None`` when the embedding certified primal/dual infeasibility.
+    ``mu`` is the extended normalized gap of the final iterate (its region's
+    Eq (7) value) and ``gap = x^T s - sum(d)`` is the complementarity gap.
+    ``mu_path`` records the recovered extended gap after every Phase-II step
+    (plus the Phase-II start), for tests of the layer crossing.
+    """
+
+    x: np.ndarray
+    y: np.ndarray
+    s: np.ndarray
+    mu: float
+    gap: float
+    objective: float
+    status: str            # "optimal" | "primal_infeasible" | "dual_infeasible"
+                           # | "no_progress" | "numerical_error" | "iter_limit"
+    iterations: int        # Phase II iterations
+    phase1_iterations: int
+    fixed_count: int       # |LD^d| of the final iterate (weights "passed")
+    primal_res: float      # raw residuals (original coordinates)
+    dual_res: float
+    primal_rel: float      # DIMACS-style scaled residuals
+    dual_rel: float
+    gap_rel: float
+    mu_path: list = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -134,6 +181,15 @@ class LPData:
         self.idx_d = slice(0, self.n_d)
         self.idx_s = slice(self.n_d, self.n_d + self.n_s)
         self.idx_f = slice(self.n_d + self.n_s, self.n)
+
+        # CHOLMOD symbolic factorization of the normal matrix, built lazily and
+        # reused across iterations (see ``_symbolic_factor``).
+        self._sym_factor = None
+        self._sym_ready = False
+        # Last successful regularization-ladder rung (list for mutability), kept
+        # across iterations so the factorization warm-starts there (see #4).
+        self._reg_rung = [0]
+        self._reg_rung_dense = [0]
 
     # -- matrix-vector products -------------------------------------------------
 
@@ -213,19 +269,68 @@ def _apply_factor(factor, B):
     return np.asarray(factor.solve(B), dtype=float)
 
 
-def _factor_sparse(M_csc):
-    """Return a callable ``B -> M^-1 B`` with regularization retry."""
+def _symbolic_factor(data, M_csc):
+    """Lazily cache (on ``data``) a reusable CHOLMOD factor for the normal matrix.
+
+    ``M_s = A_sparse Theta A_sparse^T + diag(g)`` has a sparsity pattern that is
+    independent of ``Theta`` (``theta > 0`` never changes which entries are
+    nonzero), so the fill-reducing ordering is computed once — from the first,
+    positive-definite ``M_csc`` — and every later numeric factorization reuses it
+    via ``factor.factorize``.  Returns ``None`` when scikit-sparse is unavailable
+    (the SuperLU fallback re-analyzes instead).
+    """
+    if data._sym_ready:
+        return data._sym_factor
+    data._sym_ready = True
+    data._sym_factor = None
+    if _cholmod is None or not hasattr(_cholmod, "cho_factor"):
+        return None
+    try:
+        data._sym_factor = _cholmod.cho_factor(M_csc.tocsc())
+    except Exception:
+        data._sym_factor = None
+    return data._sym_factor
+
+
+def _factor_sparse(M_csc, sym=None, rung=None):
+    """Return a callable ``B -> M^-1 B`` with regularization retry.
+
+    ``sym`` is an optional reusable CHOLMOD factor (see :func:`_symbolic_factor`)
+    whose ordering is reused for the numeric factorization via ``factorize``,
+    avoiding a fresh ordering/analysis on every iteration.  On any failure the
+    call falls back to the original analyze+factorize path (and stops reusing
+    ``sym``), so a broken reuse can never change the result.
+
+    ``rung`` is an optional mutable ``[i]`` holder for the last regularization
+    rung that succeeded; the ladder tries it first on the next call (warm start)
+    before falling back through the full ascending ladder, so a persistently
+    singular normal matrix does not re-try the known-failing base each iteration.
+    """
     M_csc = M_csc.tocsc()
     diag = M_csc.diagonal()
     scale = float(diag.mean()) if diag.size and diag.mean() > 0 else 1.0
-    regs = (0.0, 1e-12 * scale, 1e-10 * scale, 1e-8 * scale)
+    # Proactive static regularization: always factor M + delta*I with a tiny
+    # delta = 1e-14 * mean(diag) (near machine epsilon relative to the diagonal),
+    # so a numerically-singular normal matrix is SPD from the start and never
+    # triggers CHOLMOD's "not positive definite" path, while being negligible for
+    # factorable-but-ill-conditioned matrices.  Escalate only if the base fails.
+    regs = (1e-14 * scale, 1e-12 * scale, 1e-10 * scale, 1e-8 * scale)
     cache = {}
+    reuse = [sym is not None]
 
     def factor_for(reg):
         if reg not in cache:
-            M = (M_csc if reg == 0.0
-                 else M_csc + sparse.identity(M_csc.shape[0], format="csc") * reg)
-            f = _cholmod_factor(M)
+            M = M_csc + sparse.identity(M_csc.shape[0], format="csc") * reg
+            f = None
+            if reuse[0] and sym is not None:
+                try:
+                    sym.factorize(M.tocsc())
+                    f = sym
+                except Exception:
+                    f = None
+                    reuse[0] = False
+            if f is None:
+                f = _cholmod_factor(M)
             if f is None and _cholmod is None:
                 # CHOLMOD not installed at all -> SuperLU fallback.  (When CHOLMOD
                 # is present but rejects this M as indefinite, leave f = None so the
@@ -239,13 +344,21 @@ def _factor_sparse(M_csc):
 
     def solve(B):
         B = np.asarray(B, dtype=float)
-        for reg in regs:
-            f = factor_for(reg)
+        order = list(range(len(regs)))
+        if rung is not None:
+            k = int(rung[0])
+            if 0 <= k < len(regs):
+                order.remove(k)
+                order.insert(0, k)          # try last-successful rung first
+        for i in order:
+            f = factor_for(regs[i])
             if f is None:
                 continue
             try:
                 out = _apply_factor(f, B)
                 if np.all(np.isfinite(out)):
+                    if rung is not None:
+                        rung[0] = i
                     return out
             except Exception:
                 continue
@@ -254,18 +367,22 @@ def _factor_sparse(M_csc):
     return solve
 
 
-def _factor_dense(M):
-    """Return a callable ``B -> M^-1 B`` (dense SPD) with regularization retry."""
+def _factor_dense(M, rung=None):
+    """Return a callable ``B -> M^-1 B`` (dense SPD) with regularization retry.
+
+    ``rung`` is the warm-start holder described in :func:`_factor_sparse`.
+    """
     M = np.asarray(M, dtype=float)
     M = (M + M.T) / 2.0
     diag = np.diag(M)
     scale = float(diag.mean()) if diag.size and diag.mean() > 0 else 1.0
-    regs = (0.0, 1e-12 * scale, 1e-10 * scale, 1e-8 * scale)
+    # Proactive static regularization (see ``_factor_sparse``).
+    regs = (1e-14 * scale, 1e-12 * scale, 1e-10 * scale, 1e-8 * scale)
     cache = {}
 
     def factor_for(reg):
         if reg not in cache:
-            M2 = M if reg == 0.0 else M + reg * np.eye(M.shape[0])
+            M2 = M + reg * np.eye(M.shape[0])
             try:
                 cache[reg] = cho_factor(M2)
             except Exception:
@@ -274,13 +391,21 @@ def _factor_dense(M):
 
     def solve(B):
         B = np.asarray(B, dtype=float)
-        for reg in regs:
-            f = factor_for(reg)
+        order = list(range(len(regs)))
+        if rung is not None:
+            k = int(rung[0])
+            if 0 <= k < len(regs):
+                order.remove(k)
+                order.insert(0, k)
+        for i in order:
+            f = factor_for(regs[i])
             if f is None:
                 continue
             try:
                 out = cho_solve(f, B)
                 if np.all(np.isfinite(out)):
+                    if rung is not None:
+                        rung[0] = i
                     return out
             except Exception:
                 continue
@@ -312,23 +437,28 @@ class _NormalEquation:
         if data.n_d:
             g[data.row0:data.row0 + data.n_d] += (data.A_diag ** 2) * theta[data.idx_d]
         if data.n_s:
-            M_s = (data.A_sparse @ sparse.diags(theta[data.idx_s])) @ data.A_sparse.T
+            # Column-scale by theta elementwise (A.multiply(theta) == A @ diag(theta))
+            # instead of forming the diagonal and doing two sparse matmuls.  Note
+            # ``A * theta[None, :]`` is matmul (not elementwise) in scipy >= 1.16.
+            M_s = data.A_sparse.multiply(theta[data.idx_s]) @ data.A_sparse.T
         else:
             M_s = sparse.csr_matrix((data.m, data.m))
         M_s = (M_s + sparse.diags(g)).tocsc()
 
         if data.n_f == 0:
-            self._solve = _factor_sparse(M_s)
+            self._solve = _factor_sparse(M_s, sym=_symbolic_factor(data, M_s),
+                                         rung=data._reg_rung)
         elif data.m <= _DENSE_M or data.n_f > _WOODBURY_MAX:
             M = M_s.toarray() + (data.A_dense * theta[data.idx_f]) @ data.A_dense.T
-            self._solve = _factor_dense(M)
+            self._solve = _factor_dense(M, rung=data._reg_rung_dense)
         else:
             U = data.A_dense * np.sqrt(theta[data.idx_f])   # m x n_f
-            ss = _factor_sparse(M_s)
+            ss = _factor_sparse(M_s, sym=_symbolic_factor(data, M_s),
+                                rung=data._reg_rung)
             Z = ss(U)                                        # m x n_f
             H = np.eye(data.n_f) + U.T @ Z
             self._U, self._Z, self._ss = U, Z, ss
-            self._H_solve = _factor_dense(H)
+            self._H_solve = _factor_dense(H, rung=data._reg_rung_dense)
         self._ready = True
 
     def solve(self, rhs):
@@ -344,6 +474,22 @@ class _NormalEquation:
 # Newton direction (Nesterov-Todd) for the feasible-start IPM
 # ---------------------------------------------------------------------------
 
+def _refined_solve(normal, data, theta, rhs):
+    """Solve ``M dy = rhs`` (``M = A Theta A^T``) with one iterative-refinement
+    step, reusing the factorization already built inside ``normal``.
+
+    ``normal`` is a :class:`_NormalEquation`; ``theta`` is the NT scaling
+    ``x/s``.  The refinement is skipped when the first solve is already at
+    working precision, so well-conditioned problems pay only two extra matvecs.
+    """
+    dy = normal.solve(rhs)
+    Mdy = data.A_matvec(theta * data.AT_matvec(dy))
+    res = rhs - Mdy
+    if float(np.linalg.norm(res)) > 1e-12 * (1.0 + float(np.linalg.norm(rhs))):
+        dy = dy + normal.solve(res)
+    return dy
+
+
 def _newton_direction(data, x, y, s, rc, normal=None):
     """One NT step.  ``rc`` is the complementarity target residual
     (``sigma*mu*e - X s e`` plus an optional Mehrotra second-order term)."""
@@ -354,9 +500,12 @@ def _newton_direction(data, x, y, s, rc, normal=None):
         normal = _NormalEquation(data, theta)
     # rhs = r_p + A Theta r_d - A S^{-1} r_c
     rhs = r_p + data.A_matvec(theta * r_d) - data.A_matvec(rc / s)
-    dy = normal.solve(rhs)
+    dy = _refined_solve(normal, data, theta, rhs)
     ds = r_d - data.AT_matvec(dy)
-    dx = rc / s - theta * ds
+    # Compute dx as (rc - X ds)/s rather than rc/s - theta*ds: the latter
+    # subtracts two large, nearly-equal numbers (rc/s and theta*ds) and loses
+    # precision when x/s is extreme near the boundary.
+    dx = (rc - x * ds) / s
     return dx, dy, ds, normal
 
 
@@ -379,6 +528,22 @@ class _Config:
 
 
 _MIN_STEP = 1e-14
+_NO_PROGRESS_TOL = 1e-4   # require >= 0.01% gap decrease per iteration for "progress"
+_GAP_FLOOR_REL = 1e-14    # gap below this fraction of its initial value is converged
+
+
+def _no_progress(mu_new, mu_old, mu0):
+    """True when the duality gap has stopped improving this iteration.
+
+    Near machine precision ``mu`` oscillates by several percent in relative
+    terms, so a pure ``mu_new < mu_old`` test never trips reliably (the
+    ``1 - 1e-12`` factor rounds to ``1``).  Once the gap is within
+    ``_GAP_FLOOR_REL`` of its initial value it is treated as converged, and any
+    residual non-improvement is a genuine stall rather than rounding noise.
+    """
+    if mu_new <= _GAP_FLOOR_REL * mu0:
+        return True
+    return mu_new >= mu_old * (1.0 - _NO_PROGRESS_TOL)
 
 
 def _alpha_max(v, dv):
@@ -476,6 +641,29 @@ def _mehrotra_iteration(data, x, y, s, cfg):
             if alpha < _MIN_STEP:
                 return None
     return x + alpha * dx, y + alpha * dy, s + alpha * ds, mu
+
+
+def _center_lp(data, x, y, s, cfg):
+    """Center the iterate into ``cfg``'s neighborhood (pure sigma=1 steps).
+
+    Used when adaptive mode switches from a wide to a narrow neighborhood: the
+    wide-neighborhood point may lie outside the narrow one.  A full centering
+    (sigma=1) Newton step pulls the point toward the central path; a few such
+    steps bring it inside.  Unlike :func:`_step_to_neighborhood`, this takes a
+    *forward* step (capped only by positivity), because the starting point is
+    outside the neighborhood and shrinking the step would only return to it.
+    """
+    for _ in range(8):
+        if _in_neighborhood(x, s, cfg, "corrector"):
+            break
+        mu = float(x @ s / data.n)
+        dx, dy, ds, _ = _newton_direction(data, x, y, s, mu - x * s)
+        amax = min(_alpha_max(x, dx), _alpha_max(s, ds))
+        alpha = 1.0 if not np.isfinite(amax) else min(1.0, 0.99 * amax)
+        if alpha <= _MIN_STEP:
+            break
+        x, y, s = x + alpha * dx, y + alpha * dy, s + alpha * ds
+    return x, y, s
 
 
 # ---------------------------------------------------------------------------
@@ -679,10 +867,227 @@ def _numerically_optimal(gap, p_res, d_res, tol_opt, tol_feas):
     return gap <= tol_opt and p_res <= floor and d_res <= floor
 
 
-def _ipm_progress_header(title, m, n):
-    """Print a SeDuMi-style progress header (column labels)."""
+def _scaled_errors(data, x, y, s):
+    """DIMACS-style scaled residuals and duality gap.
+
+    Relative to the problem data scale, so they are meaningful on badly-scaled
+    problems (e.g. dfl001, whose ``c`` ~ 1e7) where the raw residuals are not.
+    Uses the 2-norm for consistency with the raw residuals.
+    """
+    rp = data.b - data.A_matvec(x)
+    rd = data.c - data.AT_matvec(y) - s
+    cx = float(data.c @ x)
+    by = float(data.b @ y)
+    p_rel = float(np.linalg.norm(rp) / (1.0 + np.linalg.norm(data.b)))
+    d_rel = float(np.linalg.norm(rd) / (1.0 + np.linalg.norm(data.c)))
+    gap_rel = float(abs(cx - by) / (1.0 + abs(cx) + abs(by)))
+    return p_rel, d_rel, gap_rel
+
+
+# ---------------------------------------------------------------------------
+# Basis identification + polishing (crossover to a vertex)
+# ---------------------------------------------------------------------------
+
+def _select_basis(A_csc, score, tol):
+    """Greedily select a maximal linearly independent set of columns of ``A_csc``.
+
+    Columns are considered in decreasing ``score`` (complementarity basicness,
+    ``x_j / (x_j + s_j)``); each is accepted only if it raises the rank, i.e. it
+    is linearly independent of the columns already chosen.  Independence is
+    tested with modified Gram-Schmidt plus one selective reorthogonalization
+    pass (DGKS), so near-dependent columns do not corrupt the orthonormal basis.
+    Returns the sorted column indices.  A naive "top-m by score" is *not* a
+    basis — on degenerate problems its columns are linearly dependent and the
+    basis matrix is singular (afiro: 21/27, bnl1: 521/643 independent).
+    """
+    m = A_csc.shape[0]
+    if m == 0:
+        return np.empty(0, dtype=int)
+
+    col_norm = np.asarray(A_csc.multiply(A_csc).sum(axis=0)).ravel()
+    floor = tol * float(col_norm.max()) if col_norm.size else 0.0
+    order = np.argsort(-score, kind="stable")
+
+    Q = np.zeros((m, 0))          # orthonormal basis of the selected columns
+    selected = []
+    eta = 0.5                      # DGKS reorthogonalization threshold
+    for j in order:
+        na = float(col_norm[j])
+        if na <= floor:            # (near-)zero column is dependent by definition
+            continue
+        a = np.asarray(A_csc[:, j].toarray()).ravel()
+        v = a - Q @ (Q.T @ a)
+        r = float(np.linalg.norm(v))
+        if r <= eta * na:          # nearly dependent: reorthogonalize once
+            v = v - Q @ (Q.T @ v)
+            r = float(np.linalg.norm(v))
+        if r > tol * na:           # independent of everything selected so far
+            Q = np.hstack([Q, (v / r)[:, None]])
+            selected.append(int(j))
+            if len(selected) == m:
+                break
+    return np.sort(np.asarray(selected, dtype=int))
+
+
+_POLISH_MAX_PIVOTS = 20000    # hard bound on simplex pivots during crossover
+_POLISH_MAX_M = 1000         # skip crossover above this many constraints (too slow)
+
+
+def _pivot_phase(A_csc, b, c_obj, B, tol, max_pivots):
+    """One primal-simplex phase (Dantzig entering, Bland leaving) to optimality.
+
+    From a *primal-feasible* basis ``B`` (``x_B >= 0``) of the full-row-rank
+    matrix ``A_csc``, minimize ``c_obj^T x`` subject to ``A x = b, x >= 0``.
+    Returns ``(x, y, s, B)`` — a primal-dual optimal pair with ``x``/``s``
+    complementary and non-negative to within ``tol`` — or ``None`` if the pivot
+    budget runs out or a factorization fails.  Dantzig's most-negative-reduced-
+    cost rule (much faster than Bland's on degenerate problems) is combined with
+    Bland's ratio-tie-break on the leaving variable; the pivot budget is the
+    safety net against cycling.
+    """
+    m, n = A_csc.shape
+    A = A_csc.tocsc()
+    B = list(B)
+
+    for _ in range(max_pivots):
+        try:
+            lu = splu(A[:, B])
+            x_B = np.asarray(lu.solve(b), dtype=float).ravel()
+            y = np.asarray(lu.solve(c_obj[B], trans="T"), dtype=float).ravel()
+        except Exception:
+            return None
+        s_full = c_obj - A.T @ y                     # reduced costs, all columns
+        entering = int(np.argmin(s_full))            # Dantzig: most negative
+        if s_full[entering] >= -tol:
+            x = np.zeros(n)
+            x[B] = np.clip(x_B, 0.0, None)
+            return x, y, np.clip(s_full, 0.0, None), B
+
+        d = np.asarray(lu.solve(A[:, entering].toarray().ravel()),
+                       dtype=float).ravel()
+        best = np.inf
+        leave = -1
+        for i in range(m):                           # ratio test + Bland tie-break
+            if d[i] > tol:
+                r = x_B[i] / d[i]
+                if r < best - 1e-12 or (abs(r - best) <= 1e-12
+                                        and B[i] < (B[leave] if leave >= 0 else n)):
+                    best, leave = r, i
+        if leave < 0:
+            return None                              # unbounded below
+        B[leave] = entering
+    return None                                      # pivot budget exhausted
+
+
+def _simplex_crossover(A_csc, b, c, B0, tol, max_pivots):
+    """Two-phase primal simplex from a candidate basis ``B0`` to a true vertex.
+
+    Returns ``(x, y, s)``, a primal-dual optimal pair (``x >= 0``, ``s >= 0``,
+    ``x`` and ``s`` complementary) in the *given* coordinates, or ``None`` when
+    the problem is infeasible/unbounded or the pivot budget is exhausted.  Rows
+    with ``b_i < 0`` are flipped by ±1 first so the artificial starting basis is
+    feasible; ``x`` is unchanged by the flip and ``y`` is flipped back.
+    """
+    m, n = A_csc.shape
+    b = np.asarray(b, dtype=float).ravel()
+    c = np.asarray(c, dtype=float).ravel()
+    sign = np.where(b < 0.0, -1.0, 1.0)
+    A_flip = (sparse.diags(sign) @ A_csc).tocsc()
+    b_flip = np.abs(b)
+
+    # Fast path: if the candidate basis is already primal-feasible, run Phase II
+    # directly (no artificial variables).
+    B = [int(j) for j in B0]
+    try:
+        x_B = np.asarray(splu(A_flip[:, B]).solve(b_flip), dtype=float).ravel()
+    except Exception:
+        x_B = np.full(m, -1.0)
+    if np.all(x_B >= -tol):
+        res = _pivot_phase(A_flip, b_flip, c, B, tol, max_pivots)
+        if res is not None:
+            x, y, s, _ = res
+            y = sign * y
+            return x, y, c - A_csc.T @ y
+
+    # Phase I: minimize the sum of artificial variables on [A_flip | I].
+    A_aug = sparse.hstack([A_flip, sparse.identity(m, format="csc")],
+                          format="csc").tocsc()
+    c1 = np.concatenate([np.zeros(n), np.ones(m)])
+    res = _pivot_phase(A_aug, b_flip, c1, list(range(n, n + m)), tol, max_pivots)
+    if res is None:
+        return None
+    x_aug, _, _, B = res
+    if float(np.sum(x_aug[n:])) > tol * (1.0 + float(np.sum(np.abs(x_aug[:n])))):
+        return None                                  # primal infeasible
+
+    # Drive any zero-level artificials out of the basis (degenerate pivots).
+    B = list(B)
+    inB = set(B)
+    while any(j >= n for j in B):
+        i = next(k for k, j in enumerate(B) if j >= n)
+        try:
+            lu = splu(A_aug[:, B])
+        except Exception:
+            return None
+        chosen = None
+        for e in range(n):                           # Bland: smallest valid column
+            if e in inB:
+                continue
+            d = np.asarray(lu.solve(A_aug[:, e].toarray().ravel()),
+                           dtype=float).ravel()
+            if abs(d[i]) > tol:
+                chosen = e
+                break
+        if chosen is None:
+            return None                              # rank-deficient A (unexpected)
+        inB.discard(B[i])
+        B[i] = chosen
+        inB.add(chosen)
+
+    # Phase II on the original (unflipped) column set.
+    res = _pivot_phase(A_flip, b_flip, c, B, tol, max_pivots)
+    if res is None:
+        return None
+    x, y, s, _ = res
+    y = sign * y
+    return x, y, c - A_csc.T @ y
+
+
+def _polish(data, x, y, s, tol):
+    """Crossover a near-optimal interior point to a true vertex.
+
+    Identifies a candidate optimal basis from the complementarity ratio
+    ``x_j / (x_j + s_j)`` (see :func:`_select_basis`), then runs a bounded
+    two-phase primal simplex (:func:`_simplex_crossover`) to land exactly on an
+    optimal basic feasible solution.  Returns the vertex ``(x, y, s)`` — with
+    residuals at factorization precision rather than the interior point's
+    ``~1e-6`` — or ``None`` when no optimal vertex is certified, in which case
+    the caller keeps the interior point.
+    """
+    n, m = data.n, data.m
+    if n == 0 or m == 0 or m > _POLISH_MAX_M:
+        # Crossover refactorizes the m x m basis every pivot, so it is only
+        # worthwhile for small/medium problems; on very large (degenerate)
+        # instances like dfl001 the interior point is kept.
+        return None
+
+    score = x / (x + s)
+    A = data.full_sparse().tocsc()
+    B = _select_basis(A, score, tol)
+    if B.size < m:                  # rank-deficient A: no square basis exists
+        return None
+    return _simplex_crossover(A, data.b, data.c, B, tol, _POLISH_MAX_PIVOTS)
+
+
+def _ipm_progress_header(title, m, n, labels=None):
+    """Print a SeDuMi-style progress header (column labels).
+
+    ``labels`` optionally replaces the default six column labels (used by
+    ``logdet_ipm``, whose first two value columns are the objective and the
+    extended gap instead of ``b'y`` and the LP gap)."""
     print(f"\n{title}  (m={m}, n={n})")
-    labels = ["it", "b'y", "gap", "rate", "p_feas", "d_feas"]
+    if labels is None:
+        labels = ["it", "b'y", "gap", "rate", "p_feas", "d_feas"]
     widths = [4, 12, 11, 8, 11, 11]
     print(" " + labels[0].rjust(widths[0]) + " : " + " ".join(
         c.rjust(w) for c, w in zip(labels[1:], widths[1:])))
@@ -720,7 +1125,7 @@ def feasible_ipm(A_diag, A_sparse, A_dense, b, c, x0, y0, s0, *,
                  tol_opt=1e-8, tol_feas=1e-8, max_iter=500, row0=0,
                  gamma=0.5, theta_pred=0.5, theta_corr=0.25, no_progress_k=20,
                  preprocess=True, rank_tol=1e-8, verbose=False,
-                 aggressive=False):
+                 aggressive=False, adaptive=False, polish=True):
     """Solve ``min c^T x s.t. A x = b, x >= 0`` from a given start.
 
     ``direction`` in {"mty", "mehrotra"}; ``neighborhood`` in {"narrow" (N_2),
@@ -729,7 +1134,12 @@ def feasible_ipm(A_diag, A_sparse, A_dense, b, c, x0, y0, s0, *,
     the returned ``x, y, s`` and residuals are in the original coordinates.
     With ``aggressive`` (Mehrotra only) the classic 0.9995 boundary step is
     used instead of the neighborhood backtrack, for fewer iterations (at the
-    cost of the polynomial worst-case guarantee).
+    cost of the polynomial worst-case guarantee).  With ``adaptive`` the solver
+    starts in the fast Mehrotra/wide regime and, on a stall, warm-restarts in
+    the robust MTY/narrow regime instead of returning "no_progress".  With
+    ``polish`` (default) a converged "optimal" point is crossed over to a true
+    vertex by basis identification (the interior point is kept if no certified
+    optimal basis is found).
     """
     x = np.asarray(x0, dtype=float).copy()
     y = np.asarray(y0, dtype=float).copy()
@@ -756,57 +1166,92 @@ def feasible_ipm(A_diag, A_sparse, A_dense, b, c, x0, y0, s0, *,
     odata = (data if scaling is None
              else LPData(orig[0], orig[1], orig[2], orig[3], orig[4], row0))
 
-    cfg = _Config(direction, neighborhood, tol_opt, tol_feas, max_iter,
-                  gamma, theta_pred, theta_corr, no_progress_k, aggressive)
-
     def residuals():
         return (float(np.linalg.norm(data.b - data.A_matvec(x))),
                 float(np.linalg.norm(data.c - data.AT_matvec(y) - s)))
 
     mu = float(x @ s / data.n)
-    no_progress = 0
-    it = 0
+    mu0 = mu
     prev_gap = None
     status = "iter_limit"
+    it = 0
+
+    if adaptive:
+        phases = [("mehrotra", "wide"), ("mty", "narrow")]
+    else:
+        phases = [(direction, neighborhood)]
+
     if verbose:
         _ipm_progress_header(
-            f"Primal-dual IPM (direction={direction}, "
-            f"neighborhood={neighborhood})", data.m, data.n)
-    while it < max_iter:
-        p_res, d_res = residuals()
-        if verbose:
-            d_dobj, d_gap, d_p, d_d = _recover_display(
-                scaling, odata, x, y, s, float(data.b @ y), mu)
-            _ipm_progress_line(it, d_dobj, d_gap,
-                               None if prev_gap is None else mu / prev_gap,
-                               d_p, d_d)
-        if mu <= tol_opt and p_res <= tol_feas and d_res <= tol_feas:
-            status = "optimal"
-            break
+            f"Primal-dual IPM (direction={phases[0][0]}, "
+            f"neighborhood={phases[0][1]})", data.m, data.n)
 
-        step = _mty_iteration if direction == "mty" else _mehrotra_iteration
-        out = step(data, x, y, s, cfg)
-        if out is None:
-            status = ("optimal"
-                      if _numerically_optimal(mu, p_res, d_res, tol_opt, tol_feas)
-                      else "numerical_error")
+    for ph, (d, nb) in enumerate(phases):
+        if it >= max_iter:
             break
-        x, y, s, mu_old = out
-
-        mu_new = float(x @ s / data.n)
-        if not np.isfinite(mu_new) or mu_new < 0.0:
-            status = "numerical_error"
-            break
-        if mu_new >= mu_old * (1.0 - 1e-12):
-            no_progress += 1
-            if no_progress >= no_progress_k:
-                status = "no_progress"
+        cfg = _Config(d, nb, tol_opt, tol_feas, max_iter,
+                      gamma, theta_pred, theta_corr, no_progress_k, aggressive)
+        step = _mty_iteration if d == "mty" else _mehrotra_iteration
+        no_progress = 0
+        if ph > 0:
+            # warm-started restart: center into the narrow neighborhood first
+            x, y, s = _center_lp(data, x, y, s, cfg)
+            mu = float(x @ s / data.n)
+            prev_gap = None
+            if verbose:
+                _ipm_progress_header(
+                    f"Primal-dual IPM (restart direction={d}, "
+                    f"neighborhood={nb})", data.m, data.n)
+        while it < max_iter:
+            p_res, d_res = residuals()
+            if verbose:
+                d_dobj, d_gap, d_p, d_d = _recover_display(
+                    scaling, odata, x, y, s, float(data.b @ y), mu)
+                _ipm_progress_line(it, d_dobj, d_gap,
+                                   None if prev_gap is None else mu / prev_gap,
+                                   d_p, d_d)
+            if mu <= tol_opt and p_res <= tol_feas and d_res <= tol_feas:
+                status = "optimal"
                 break
-        else:
-            no_progress = 0
-        prev_gap = mu
-        mu = mu_new
-        it += 1
+
+            out = step(data, x, y, s, cfg)
+            if out is None:
+                status = ("optimal"
+                          if _numerically_optimal(mu, p_res, d_res, tol_opt, tol_feas)
+                          else "numerical_error")
+                break
+            x, y, s, mu_old = out
+
+            mu_new = float(x @ s / data.n)
+            if not np.isfinite(mu_new) or mu_new < 0.0:
+                status = "numerical_error"
+                break
+            if _no_progress(mu_new, mu_old, mu0):
+                no_progress += 1
+                if no_progress >= no_progress_k:
+                    if ph + 1 < len(phases):
+                        break  # stall: switch to the robust phase, warm-started
+                    p_res, d_res = residuals()
+                    status = ("optimal"
+                              if _numerically_optimal(mu_new, p_res, d_res,
+                                                      tol_opt, tol_feas)
+                              else "no_progress")
+                    break
+            else:
+                no_progress = 0
+            prev_gap = mu
+            mu = mu_new
+            it += 1
+        if status != "iter_limit":
+            break
+
+    polished = False
+    if polish and status == "optimal":
+        pol = _polish(data, x, y, s, tol_feas)
+        if pol is not None:
+            x, y, s = pol
+            mu = 0.0
+            polished = True
 
     if scaling is not None:
         x = scaling.recover_x(x)
@@ -817,9 +1262,12 @@ def feasible_ipm(A_diag, A_sparse, A_dense, b, c, x0, y0, s0, *,
         d_res = float(np.linalg.norm(odata.c - odata.AT_matvec(y) - s))
     else:
         p_res, d_res = residuals()
+    p_rel, d_rel, gap_rel = _scaled_errors(odata, x, y, s)
 
     return IPMResult(x=x, y=y, s=s, mu=mu, status=status,
-                     iterations=it, primal_res=p_res, dual_res=d_res)
+                     iterations=it, primal_res=p_res, dual_res=d_res,
+                     primal_rel=p_rel, dual_rel=d_rel, gap_rel=gap_rel,
+                     polished=polished)
 
 
 # ---------------------------------------------------------------------------
@@ -887,10 +1335,10 @@ def _hsd_newton(data, x, y, tau, theta, s, kappa, r_p, r_d, r_g, nu, r_cx, r_ct)
     rt = (R3 + R6 / tau + float(data.c @ th_R5x) - float(data.c @ th_R2)
           - (r_g - float(data.c @ th_rd)) * dtheta)
 
-    # Schur complement on M (one factorization, two solves).
+    # Schur complement on M (one factorization, two solves, each refined).
     normal = _NormalEquation(data, th)
-    u = normal.solve(alpha)                     # M^{-1} alpha
-    v = normal.solve(ry)                        # M^{-1} ry
+    u = _refined_solve(normal, data, th, alpha)  # M^{-1} alpha
+    v = _refined_solve(normal, data, th, ry)     # M^{-1} ry
     btu = float(beta @ u)
     sigma = delta - btu
     # sigma = c^T Theta c - (A Theta c)^T M^-1 (A Theta c) + b^T M^-1 b + kappa/tau
@@ -911,12 +1359,39 @@ def _hsd_newton(data, x, y, tau, theta, s, kappa, r_p, r_d, r_g, nu, r_cx, r_ct)
     return dx, dy, dtau, dtheta, ds, dkappa
 
 
+def _center_hsd(data, x, y, tau, theta, s, kappa, r_p, r_d, r_g, nu, cfg):
+    """Center the embedding iterate into ``cfg``'s neighborhood (sigma=1)."""
+    n = data.n
+    for _ in range(8):
+        p = np.concatenate([x, [tau]])
+        q = np.concatenate([s, [kappa]])
+        if _in_neighborhood(p, q, cfg, "corrector"):
+            break
+        mu = float((x @ s + tau * kappa) / (n + 1))
+        dx, dy, dtau, dtheta, ds, dkappa = _hsd_newton(
+            data, x, y, tau, theta, s, kappa, r_p, r_d, r_g, nu,
+            mu - x * s, mu - tau * kappa)
+        dp = np.concatenate([dx, [dtau]])
+        dq = np.concatenate([ds, [dkappa]])
+        amax = min(_alpha_max(p, dp), _alpha_max(q, dq))
+        alpha = 1.0 if not np.isfinite(amax) else min(1.0, 0.99 * amax)
+        if alpha <= _MIN_STEP:
+            break
+        x = x + alpha * dx
+        y = y + alpha * dy
+        tau = tau + alpha * dtau
+        theta = theta + alpha * dtheta
+        s = s + alpha * ds
+        kappa = kappa + alpha * dkappa
+    return x, y, tau, theta, s, kappa
+
+
 def embedding_ipm(A_diag, A_sparse, A_dense, b, c, *,
                   target_mu=None, direction="mty", neighborhood="wide",
                   tol_opt=1e-8, tol_feas=1e-8, max_iter=500, row0=0,
                   gamma=0.5, theta_pred=0.5, theta_corr=0.25, no_progress_k=20,
                   preprocess=True, rank_tol=1e-8, verbose=False,
-                  aggressive=False):
+                  aggressive=False, adaptive=False, polish=True):
     """Solve via the homogeneous self-dual embedding (no feasible start needed).
 
     With ``target_mu`` set, stop once an extracted point is feasible (to
@@ -927,7 +1402,12 @@ def embedding_ipm(A_diag, A_sparse, A_dense, b, c, *,
     is equilibrated to unit max-norm; the returned ``x, y, s`` and residuals
     are in the original problem's coordinates.  With ``aggressive`` (Mehrotra
     only) the classic 0.9995 boundary step is used instead of the neighborhood
-    backtrack.
+    backtrack.  With ``adaptive`` the solver starts in the fast Mehrotra/wide
+    regime and, on a stall, warm-restarts in the robust MTY/narrow regime
+    instead of returning "no_progress".  With ``polish`` (default) a converged
+    "optimal" point is crossed over to a true vertex by basis identification
+    (skipped in ``target_mu`` mode, which must return a strictly interior
+    point for ``feasible_ipm``).
     """
     scaling = None
     orig = None
@@ -956,9 +1436,6 @@ def embedding_ipm(A_diag, A_sparse, A_dense, b, c, *,
     r_g = float(data.c @ x) - float(data.b @ y) + kappa
     nu = float(x @ s) + tau * kappa
 
-    cfg = _Config(direction, neighborhood, tol_opt, tol_feas, max_iter,
-                  gamma, theta_pred, theta_corr, no_progress_k, aggressive)
-
     def extracted_residuals():
         if tau <= 0.0:
             return np.inf, np.inf
@@ -966,15 +1443,25 @@ def embedding_ipm(A_diag, A_sparse, A_dense, b, c, *,
                 float(np.linalg.norm(data.c - data.AT_matvec(y) / tau - s / tau)))
 
     mu = float((x @ s + tau * kappa) / (n + 1))
-    no_progress = 0
-    it = 0
+    mu0 = mu
     prev_gap = None
     status = "iter_limit"
+    it = 0
     tau_min = 1e-8
+
+    if adaptive:
+        phases = [("mehrotra", "wide"), ("mty", "narrow")]
+    else:
+        phases = [(direction, neighborhood)]
+    ph = 0
+    cfg = _Config(phases[0][0], phases[0][1], tol_opt, tol_feas, max_iter,
+                  gamma, theta_pred, theta_corr, no_progress_k, aggressive)
+    no_progress = 0
+
     if verbose:
         _ipm_progress_header(
-            f"Homogeneous self-dual IPM (direction={direction}, "
-            f"neighborhood={neighborhood})", m, n)
+            f"Homogeneous self-dual IPM (direction={phases[0][0]}, "
+            f"neighborhood={phases[0][1]})", m, n)
 
     while it < max_iter:
         # --- termination on the extracted point ---
@@ -1011,7 +1498,8 @@ def embedding_ipm(A_diag, A_sparse, A_dense, b, c, *,
         p = np.concatenate([x, [tau]])
         q = np.concatenate([s, [kappa]])
 
-        if direction == "mty":
+        d = phases[ph][0]
+        if d == "mty":
             # predictor (affine)
             dx, dy, dtau, dtheta, ds, dkappa = _hsd_newton(
                 data, x, y, tau, theta, s, kappa, r_p, r_d, r_g, nu,
@@ -1113,10 +1601,32 @@ def embedding_ipm(A_diag, A_sparse, A_dense, b, c, *,
         if not np.isfinite(mu_new) or mu_new < 0.0:
             status = "numerical_error"
             break
-        if mu_new >= mu_old * (1.0 - 1e-12):
+        if _no_progress(mu_new, mu_old, mu0):
             no_progress += 1
             if no_progress >= no_progress_k:
-                status = "no_progress"
+                if ph + 1 < len(phases):
+                    # stall: warm-restart in the robust regime
+                    ph += 1
+                    cfg = _Config(phases[ph][0], phases[ph][1], tol_opt,
+                                  tol_feas, max_iter, gamma, theta_pred,
+                                  theta_corr, no_progress_k, aggressive)
+                    x, y, tau, theta, s, kappa = _center_hsd(
+                        data, x, y, tau, theta, s, kappa, r_p, r_d, r_g, nu, cfg)
+                    mu = float((x @ s + tau * kappa) / (n + 1))
+                    prev_gap = None
+                    no_progress = 0
+                    if verbose:
+                        _ipm_progress_header(
+                            f"Homogeneous self-dual IPM (restart direction="
+                            f"{phases[ph][0]}, neighborhood={phases[ph][1]})", m, n)
+                    continue
+                p_res, d_res = extracted_residuals()
+                gap_check = (float(x @ s / (tau * tau * n))
+                             if tau > tau_min else np.inf)
+                status = ("optimal"
+                          if tau > tau_min and _numerically_optimal(
+                              gap_check, p_res, d_res, tol_opt, tol_feas)
+                          else "no_progress")
                 break
         else:
             no_progress = 0
@@ -1129,6 +1639,13 @@ def embedding_ipm(A_diag, A_sparse, A_dense, b, c, *,
         p_res, d_res = extracted_residuals()
         gap = float(x @ s / (tau * tau * n))
         x_e, y_e, s_e = x / tau, y / tau, s / tau
+        polished = False
+        if polish and status == "optimal":
+            pol = _polish(data, x_e, y_e, s_e, tol_feas)
+            if pol is not None:
+                x_e, y_e, s_e = pol
+                gap = 0.0
+                polished = True
         if scaling is not None:
             x_e = scaling.recover_x(x_e)
             y_e = scaling.recover_y(y_e)
@@ -1136,11 +1653,629 @@ def embedding_ipm(A_diag, A_sparse, A_dense, b, c, *,
             gap = scaling.recover_mu(gap)
             p_res = float(np.linalg.norm(odata.b - odata.A_matvec(x_e)))
             d_res = float(np.linalg.norm(odata.c - odata.AT_matvec(y_e) - s_e))
+        p_rel, d_rel, gap_rel = _scaled_errors(odata, x_e, y_e, s_e)
         return EmbeddingResult(x=x_e, y=y_e, s=s_e, mu=gap,
                                status=status, iterations=it, tau=tau,
-                               theta=theta, primal_res=p_res, dual_res=d_res)
+                               theta=theta, primal_res=p_res, dual_res=d_res,
+                               primal_rel=p_rel, dual_rel=d_rel, gap_rel=gap_rel,
+                               polished=polished)
     if scaling is not None:
         mu = scaling.recover_mu(mu)
     return EmbeddingResult(x=None, y=None, s=None, mu=mu, status=status,
                            iterations=it, tau=tau, theta=theta,
-                           primal_res=np.inf, dual_res=np.inf)
+                           primal_res=np.inf, dual_res=np.inf,
+                           primal_rel=np.inf, dual_rel=np.inf, gap_rel=np.inf)
+
+
+# ---------------------------------------------------------------------------
+# Log-det LP: min c^T x - sum_j d_j log x_j  s.t.  A x = b, x >= 0
+#
+# Layered long-step path-following algorithm of Tsuchiya & Xia (2007),
+# specialized to LP (N_i = 1, NT direction).  All machinery below is shared
+# with the LP solvers above: the Newton system is exactly
+# ``_newton_direction`` with the complementarity target residual
+# ``rc = t - x*s``, and the layer structure lives only in the region/mu
+# bookkeeping and the three-phase driver.  See LP_logdet_prompt.md.
+# ---------------------------------------------------------------------------
+
+# relative slack on waypoint/stop comparisons: a step that lands on its target
+# does so to ~1 ulp (sigma = mu_t/mu rounds to 1 at the boundary), so the exact
+# comparisons ``mu <= target`` / ``gap <= tol`` can miss by one ulp and freeze
+# the iterate in a sigma = 1 centering loop; this slack is far below the
+# solver's own tolerances and only absorbs that roundoff.
+_LOGDET_SLACK = 1e-8
+# step sizes below this trigger the centering safeguard (see the driver loop)
+_LOGDET_ALPHA_FLOOR = 0.05
+
+
+def _logdet_levels(d):
+    """Levels of the weighted log-det LP for a weight vector ``d``.
+
+    Returns ``(c_hat, LD_list, b)`` (Eqs (4)/(6) of the paper): the distinct
+    positive weight values ``c_hat`` sorted decreasing, the nested fixed sets
+    ``LD_list[k] = {j : d_j >= c_hat[k]}``, and the region bounds
+    ``b = [inf, b_1, ..., b_D, sum(d)]`` with
+    ``b_k = sum_{j in LD^k} d_j + c_hat[k] * (n - |LD^k|)`` (b_0 = inf,
+    b_{D+1} = sum(d)).  Region d of a feasible point is the largest d with
+    ``x^T s <= b_d``, i.e. its fixed set is ``LD^d``.
+    """
+    d = np.asarray(d, dtype=float).ravel()
+    n = d.size
+    c_hat = np.sort(np.unique(d[d > 0.0]))[::-1]
+    D = c_hat.size
+    LD_list = [np.flatnonzero(d >= w) for w in c_hat]
+    b = np.empty(D + 2)
+    b[0] = np.inf
+    for k in range(D):
+        idx = LD_list[k]
+        b[k + 1] = float(d[idx].sum()) + c_hat[k] * (n - idx.size)
+    b[D + 1] = float(d.sum())
+    return c_hat, LD_list, b
+
+
+def _logdet_mu(d, xs_sum, c_hat, LD_list, b):
+    """Region index and extended normalized gap of a point with total
+    complementarity ``x^T s = xs_sum`` (Eq (7) of the paper).
+
+    The region is the largest ``r`` with ``xs_sum <= b_r`` (b_0 = inf).  In
+    region r the fixed set is ``LD^r`` and
+    ``mu = (xs_sum - sum_{j in LD^r} d_j) / (n - |LD^r|)``; in the degenerate
+    final region where every coordinate is weighted (n - |LD^D| = 0) the
+    fallback ``mu = (xs_sum - sum(d)) / n`` is used.
+    """
+    d = np.asarray(d, dtype=float).ravel()
+    n = d.size
+    D = c_hat.size
+    if D == 0:
+        return 0, (xs_sum / n if n else 0.0)
+    # b[1:D+1] is decreasing; region = D - (count of b_k >= xs_sum)
+    region = D - int(np.searchsorted(b[1:D + 1][::-1], xs_sum, side="left"))
+    if region == 0:
+        return 0, xs_sum / n
+    idx = LD_list[region - 1]
+    n_free = n - idx.size
+    if n_free > 0:
+        return region, (xs_sum - float(d[idx].sum())) / n_free
+    return region, (xs_sum - float(d.sum())) / n
+
+
+def _logdet_in_neighborhood(d, LD_list, x, s, region, mu,
+                            neighborhood, beta, theta):
+    """Whether ``(x, s)`` lies in the extended-path neighborhood of its own
+    region ``region`` with extended gap ``mu`` (Sec. 3 of LP_logdet_prompt.md).
+
+    The path target is ``t_j = d_j`` on the fixed set and ``t_j = mu`` on the
+    free coordinates.  narrow -> ``||xs - t||_2 <= theta * mu``; wide ->
+    one-sided lower bounds ``xs_j >= d_j - beta*mu`` (fixed) and
+    ``xs_j >= (1-beta)*mu`` (free).
+    """
+    xs = x * s
+    if neighborhood == "wide":
+        lb = np.full(x.size, (1.0 - beta) * mu)
+        if region > 0:
+            idx = LD_list[region - 1]
+            lb[idx] = d[idx] - beta * mu
+        return bool(np.all(xs >= lb))
+    t = np.full(x.size, mu)
+    if region > 0:
+        idx = LD_list[region - 1]
+        t[idx] = d[idx]
+    return float(np.linalg.norm(xs - t)) <= theta * mu
+
+
+def _logdet_step_to_neighborhood(d, c_hat, LD_list, b, x, s, dx, ds,
+                                 neighborhood, beta, theta):
+    """Largest alpha <= 1 keeping the candidate strictly positive and inside
+    the extended-path neighborhood, backtracked by 0.5.  Membership is tested
+    by recomputing the *candidate's own* region, mu and target (the same
+    pattern as :func:`_step_to_neighborhood`)."""
+    amax = min(_alpha_max(x, dx), _alpha_max(s, ds))
+    a = 1.0 if not np.isfinite(amax) else min(amax, 1.0)
+    while a > _MIN_STEP:
+        xn = x + a * dx
+        sn = s + a * ds
+        if np.min(xn) <= 0.0 or np.min(sn) <= 0.0:
+            a *= 0.5
+            continue
+        region, mu = _logdet_mu(d, float(xn @ sn), c_hat, LD_list, b)
+        if mu > 0.0 and _logdet_in_neighborhood(
+                d, LD_list, xn, sn, region, mu, neighborhood, beta, theta):
+            return a
+        a *= 0.5
+    return 0.0
+
+
+def _logdet_center(data, d, c_hat, LD_list, b, x, y, s,
+                   neighborhood, beta, theta):
+    """Center the iterate into the extended-path neighborhood with sigma = 1
+    steps (the analog of :func:`_center_lp`).
+
+    Used at the Phase-I handoff: the embedding's wide neighborhood on
+    ``(x, tau, s, kappa)`` only implies ``xs_j >= 0.5 * x^T s / (n + 1)`` on
+    the extracted point, which is marginally looser than the extended wide
+    neighborhood ``xs_j >= 0.5 * mu = 0.5 * x^T s / n`` at LD = {}.  A few
+    forward centering steps (sigma = 1 keeps the gap invariant) close the
+    gap.  Like :func:`_center_lp` the step is *forward* (capped only by
+    positivity), because the start may be outside the neighborhood.
+    """
+    for _ in range(8):
+        region, mu = _logdet_mu(d, float(x @ s), c_hat, LD_list, b)
+        if _logdet_in_neighborhood(d, LD_list, x, s, region, mu,
+                                   neighborhood, beta, theta):
+            break
+        t = np.full(data.n, mu)
+        if region > 0:
+            idx = LD_list[region - 1]
+            t[idx] = d[idx]
+        dx, dy, ds, _ = _newton_direction(data, x, y, s, t - x * s)
+        amax = min(_alpha_max(x, dx), _alpha_max(s, ds))
+        alpha = 1.0 if not np.isfinite(amax) else min(1.0, 0.99 * amax)
+        if alpha <= _MIN_STEP:
+            break
+        x, y, s = x + alpha * dx, y + alpha * dy, s + alpha * ds
+    return x, y, s
+
+
+def _logdet_ascent(data, beta, x, y, s, mu_up, max_iter, verbose=False):
+    """Follow the ordinary central path (LD = {}) *upward* to mu >= mu_up.
+
+    The HSD embedding only certifies feasibility near optimality (its
+    constraint residuals scale with theta -> 0), so the extracted feasible
+    point typically has a gap that undercuts the largest weight.  This
+    routine climbs back up the ordinary central path with target
+    ``mu_up * e`` (the analog of the two-stage idea of Fushiki-Horiuchi-
+    Tsuchiya: the ordinary path first, the log-det path second), keeping the
+    extended wide neighborhood with LD = {} -- i.e. ``xs_j >= (1-beta) * mu``
+    on the candidate's own mu -- so the handoff point lies in region 0 with
+    mu > c_hat^1.  Returns ``(x, y, s, iterations, ok)``.
+    """
+    it = 0
+    while it < max_iter:
+        mu = float(x @ s / data.n)
+        if mu >= mu_up * (1.0 - _LOGDET_SLACK):
+            return x, y, s, it, True
+        t = np.full(data.n, mu_up)
+        dx, dy, ds, _ = _newton_direction(data, x, y, s, t - x * s)
+        amax = min(_alpha_max(x, dx), _alpha_max(s, ds))
+        a = 1.0 if not np.isfinite(amax) else min(amax, 1.0)
+        while a > _MIN_STEP:
+            xn = x + a * dx
+            sn = s + a * ds
+            if np.min(xn) <= 0.0 or np.min(sn) <= 0.0:
+                a *= 0.5
+                continue
+            mu_n = float(xn @ sn / data.n)
+            if mu_n > 0.0 and np.all(xn * sn >= (1.0 - beta) * mu_n):
+                break
+            a *= 0.5
+        if a <= _MIN_STEP:
+            return x, y, s, it, False
+        x, y, s = x + a * dx, y + a * dy, s + a * ds
+        it += 1
+    return x, y, s, it, mu >= mu_up * (1.0 - _LOGDET_SLACK)
+
+
+def logdet_ipm(A_diag, A_sparse, A_dense, b, c, d, *,
+               tol_opt=1e-8, tol_feas=1e-8, max_iter=500, row0=0,
+               neighborhood="wide", beta=0.5, theta=0.25,
+               sigma_min=0.1, phase1_margin=0.5, layer_delta=0.1,
+               no_progress_k=20, preprocess=True, rank_tol=1e-8,
+               verbose=False):
+    """Solve ``min c^T x - sum_j d_j log x_j  s.t.  A x = b, x >= 0``.
+
+    The LP specialization (N_i = 1, NT direction) of the layered long-step
+    path-following algorithm of Tsuchiya & Xia (2007) for weighted determinant
+    maximization.  ``d`` (length ``n``) holds the log-term weights aligned
+    with ``x``/``c``: ``d_j > 0`` means the coordinate carries ``d_j log x_j``
+    and its optimum is interior with ``x_j s_j = d_j``; ``d_j = 0`` means an
+    ordinary LP coordinate with ``x_j s_j = 0``.  ``d >= 0`` is required (a
+    negative weight makes the objective nonconvex); ``d == 0`` reduces to the
+    plain LP and runs the existing ``embedding_ipm -> feasible_ipm`` pipeline.
+
+    Three phases (all in the preprocessed coordinates when ``preprocess``):
+
+    1. Phase I: ``embedding_ipm`` in ``target_mu`` mode finds a feasible
+       point.  Since the embedding only certifies feasibility near
+       optimality, its gap usually undercuts the largest weight; the point is
+       then climbed back up the ordinary central path to
+       ``mu = c_hat^1 * (1 + phase1_margin)`` (the two-stage idea of
+       Fushiki-Horiuchi-Tsuchiya).
+    2. Phase II-a: target-following along the extended central path through
+       the layers ``c_hat^1 - delta, c_hat^2 - delta, ...`` (one per distinct
+       positive weight value), fixing one weight group per layer.
+    3. Phase II-b: the final region, where the iteration is a standard LP
+       long-step IPM on the unweighted coordinates with the weighted ones kept
+       at complementarity ``d_j``.  No polishing/crossover: the optimum is
+       interior on every weighted coordinate.
+
+    ``neighborhood`` in {"wide" (default, N_-inf with ``beta``), "narrow"
+    (N_2 with ``theta``)}; both use the sigma schedule
+    ``sigma = clip(mu_target / mu, sigma_min, 1)``.  All returned quantities
+    are in the original problem's coordinates.  ``max_iter`` budgets Phase II;
+    the Phase-I embedding inherits ``tol_opt, tol_feas, max_iter, preprocess,
+    rank_tol, verbose``.
+    """
+    b_orig = np.array(b, dtype=float, copy=True).ravel()
+    c_orig = np.array(c, dtype=float, copy=True).ravel()
+    d = np.array(d, dtype=float, copy=True).ravel()
+    n = c_orig.size
+    if d.size != n:
+        raise ValueError(f"d has size {d.size} but c has size {n}")
+    if np.any(d < 0.0):
+        raise ValueError("log-term weights d must be >= 0 (a negative weight "
+                         "makes the objective nonconvex)")
+    if neighborhood not in ("wide", "narrow"):
+        raise ValueError(f"neighborhood must be 'wide' or 'narrow', "
+                         f"got {neighborhood!r}")
+    if not 0.0 < sigma_min <= 1.0:
+        raise ValueError("sigma_min must be in (0, 1]")
+    if not 0.0 < layer_delta < 1.0:
+        raise ValueError("layer_delta must be in (0, 1)")
+
+    # normalization guards (same as _preprocess); the factor is 1 when
+    # preprocessing is off
+    b_norm = float(np.max(np.abs(b_orig))) if b_orig.size else 1.0
+    c_norm = float(np.max(np.abs(c_orig))) if c_orig.size else 1.0
+    if b_norm == 0.0:
+        b_norm = 1.0
+    if c_norm == 0.0:
+        c_norm = 1.0
+    scale_factor = b_norm * c_norm if preprocess else 1.0
+
+    # the weights interact with preprocessing as d_sc = d / (b_norm * c_norm):
+    # x_orig = b_norm * col * x turns d_j log x_orig,j into
+    # d_sc,j log x_j plus a constant (Sec. 6 of LP_logdet_prompt.md)
+    d_sc = d / scale_factor
+    c_hat, LD_list, b_lv = _logdet_levels(d_sc)
+    D = c_hat.size
+    sum_d_sc = float(d_sc.sum())
+
+    # ---- degenerate branch: no log terms -> ordinary LP ---------------------
+    if D == 0:
+        e = embedding_ipm(A_diag, A_sparse, A_dense, b_orig, c_orig,
+                          target_mu=1.0, preprocess=preprocess,
+                          rank_tol=rank_tol, tol_opt=tol_opt,
+                          tol_feas=tol_feas, max_iter=max_iter,
+                          verbose=verbose)
+        if e.status not in ("feasible_point", "optimal"):
+            return LogdetResult(x=e.x, y=e.y, s=e.s, mu=e.mu, gap=0.0,
+                                objective=float("nan"), status=e.status,
+                                iterations=0,
+                                phase1_iterations=e.iterations, fixed_count=0,
+                                primal_res=e.primal_res, dual_res=e.dual_res,
+                                primal_rel=e.primal_rel, dual_rel=e.dual_rel,
+                                gap_rel=e.gap_rel)
+        x0, y0, s0 = e.to_feasible_start()
+        r = feasible_ipm(A_diag, A_sparse, A_dense, b_orig, c_orig, x0, y0, s0,
+                         preprocess=preprocess, rank_tol=rank_tol,
+                         tol_opt=tol_opt, tol_feas=tol_feas,
+                         max_iter=max_iter, verbose=verbose)
+        return LogdetResult(x=r.x, y=r.y, s=r.s, mu=r.mu,
+                            gap=float(r.x @ r.s),
+                            objective=float(c_orig @ r.x), status=r.status,
+                            iterations=r.iterations,
+                            phase1_iterations=e.iterations, fixed_count=0,
+                            primal_res=r.primal_res, dual_res=r.dual_res,
+                            primal_rel=r.primal_rel, dual_rel=r.dual_rel,
+                            gap_rel=r.gap_rel)
+
+    # ---- Phase I: feasible point with mu > c_hat^1 --------------------------
+    # target_mu is compared against the *scaled-coordinate* gap inside
+    # embedding_ipm, whose returned e.mu is recovered to original coordinates;
+    # hence the division by b_norm * c_norm here.
+    target_mu = c_hat[0] * (1.0 + phase1_margin) / scale_factor
+    e = embedding_ipm(A_diag, A_sparse, A_dense, b_orig, c_orig,
+                      target_mu=target_mu, direction="mty",
+                      neighborhood="wide", preprocess=preprocess,
+                      rank_tol=rank_tol, tol_opt=tol_opt,
+                      tol_feas=tol_feas, max_iter=max_iter,
+                      verbose=verbose, polish=False)
+    if e.status in ("primal_infeasible", "dual_infeasible"):
+        return LogdetResult(x=None, y=None, s=None, mu=e.mu, gap=np.inf,
+                            objective=float("nan"), status=e.status,
+                            iterations=0,
+                            phase1_iterations=e.iterations, fixed_count=0,
+                            primal_res=np.inf, dual_res=np.inf,
+                            primal_rel=np.inf, dual_rel=np.inf,
+                            gap_rel=np.inf)
+    if e.status not in ("feasible_point", "optimal"):
+        return LogdetResult(x=e.x, y=e.y, s=e.s, mu=e.mu, gap=np.inf,
+                            objective=float("nan"), status=e.status,
+                            iterations=0,
+                            phase1_iterations=e.iterations, fixed_count=0,
+                            primal_res=e.primal_res, dual_res=e.dual_res,
+                            primal_rel=e.primal_rel, dual_rel=e.dual_rel,
+                            gap_rel=e.gap_rel)
+
+    # ---- Phase II: work in the preprocessed (scaled) coordinates ------------
+    orig = (b_orig, c_orig, A_diag, A_sparse, A_dense)
+    if preprocess:
+        A_d, A_s, A_f, b_sc, c_sc, scaling = _preprocess(
+            A_diag, A_sparse, A_dense, b_orig, c_orig, row0, rank_tol)
+    else:
+        A_d, A_s, A_f, b_sc, c_sc = A_diag, A_sparse, A_dense, b_orig, c_orig
+        scaling = None
+    data = LPData(b_sc, c_sc, A_d, A_s, A_f, row0)
+    odata = (data if scaling is None
+             else LPData(orig[0], orig[1], orig[2], orig[3], orig[4], row0))
+
+    x0, y0, s0 = e.to_feasible_start()
+    if scaling is not None:
+        x = scaling.scale_x(x0)
+        y = scaling.scale_y(y0)
+        s = scaling.scale_s(s0)
+    else:
+        x, y, s = x0.copy(), y0.copy(), s0.copy()
+    if x.shape != (data.n,) or s.shape != (data.n,) or y.shape != (data.m,):
+        raise ValueError("Phase-I point shapes do not match problem dimensions")
+    if np.min(x) <= 0.0 or np.min(s) <= 0.0:
+        raise ValueError("Phase-I point must be strictly positive")
+
+    # The embedding's extracted point is feasible only near optimality (its
+    # constraint residuals scale with theta -> 0), so its gap usually
+    # undercuts c_hat^1 -- no retry with a looser target changes that.  When
+    # it does, climb back up the ordinary central path to
+    # mu = c_hat^1 * (1 + phase1_margin) so the layer descent starts in
+    # region 0 with mu > c_hat^1.
+    ascent_iters = 0
+    if float(x @ s / data.n) <= c_hat[0]:
+        if verbose:
+            _ipm_progress_header(
+                f"Log-det IPM Phase I (ascent to mu > "
+                f"{c_hat[0] * (1.0 + phase1_margin):.3e})", data.m, data.n)
+        x, y, s, ascent_iters, ok = _logdet_ascent(
+            data, beta, x, y, s, c_hat[0] * (1.0 + phase1_margin),
+            max_iter, verbose)
+        if not ok:
+            xs_sum = float(x @ s)
+            region, mu = _logdet_mu(d_sc, xs_sum, c_hat, LD_list, b_lv)
+            gap = xs_sum - sum_d_sc
+            p_res, d_res = (float(np.linalg.norm(data.b - data.A_matvec(x))),
+                            float(np.linalg.norm(data.c - data.AT_matvec(y) - s)))
+            if scaling is not None:
+                x_o = scaling.recover_x(x)
+                y_o = scaling.recover_y(y)
+                s_o = scaling.recover_s(s)
+                gap_o = scaling.recover_scale(gap)
+                mu_o = scaling.recover_mu(mu)
+                p_res = float(np.linalg.norm(odata.b - odata.A_matvec(x_o)))
+                d_res = float(np.linalg.norm(odata.c - odata.AT_matvec(y_o) - s_o))
+            else:
+                x_o, y_o, s_o = x, y, s
+                gap_o, mu_o = gap, mu
+            return LogdetResult(x=x_o, y=y_o, s=s_o, mu=mu_o, gap=gap_o,
+                                objective=float("nan"),
+                                status="numerical_error", iterations=0,
+                                phase1_iterations=e.iterations + ascent_iters,
+                                fixed_count=0, primal_res=p_res,
+                                dual_res=d_res, primal_rel=np.inf,
+                                dual_rel=np.inf, gap_rel=np.inf)
+
+    # close the handoff gap (the embedding's wide neighborhood on
+    # (x, tau, s, kappa) is marginally looser than the extended wide
+    # neighborhood at LD = {}), keeping mu invariant
+    x, y, s = _logdet_center(data, d_sc, c_hat, LD_list, b_lv, x, y, s,
+                             neighborhood, beta, theta)
+
+    # layer target sequence mu_d = c_hat^d - delta; delta is relative to the
+    # smallest gap between distinct weights (so each target lies strictly
+    # inside its region), or to c_hat^1 itself when D = 1
+    if D > 1:
+        delta = layer_delta * float(np.min(c_hat[:-1] - c_hat[1:]))
+    else:
+        delta = layer_delta * float(c_hat[0])
+    # Degenerate final region: when every coordinate is weighted,
+    # b_D = b_{D+1} = sum(d), so SR^D has zero width and "delta inside" it is
+    # unreachable -- the last weight group is then aimed at (and fixed on)
+    # the boundary c_hat^D itself.
+    n_free_final = n - LD_list[-1].size
+    degenerate_final = n_free_final == 0
+    waypoints = [float(w) - delta for w in c_hat]
+    if degenerate_final:
+        waypoints[-1] = float(c_hat[-1])
+    layer = 0
+    mu_target = waypoints[0]
+    # final region: aim the *gap* at tol_opt.  There mu = gap / n_free (the
+    # free-coordinate count; all-weighted problems fall back to mu = gap / n),
+    # so the final mu target is tol_opt over the same denominator -- reaching
+    # it and stopping on ``gap <= tol_opt`` are then exactly the same event.
+    mu_denom = n_free_final if n_free_final else n
+    mu_final = tol_opt / mu_denom if mu_denom else tol_opt
+
+    def residuals():
+        return (float(np.linalg.norm(data.b - data.A_matvec(x))),
+                float(np.linalg.norm(data.c - data.AT_matvec(y) - s)))
+
+    def rec_mu(v):
+        return scaling.recover_mu(v) if scaling is not None else float(v)
+
+    # scaled-coordinate objective with the log-term scaling constant folded
+    # in, so scaling.recover_scale(dobj_scaled()) is exactly the original
+    # objective (Sec. 6 of LP_logdet_prompt.md)
+    log_const = 0.0
+    if scaling is not None:
+        log_const = float(d_sc @ (np.log(scaling.b_norm) + np.log(scaling.col)))
+
+    def dobj_scaled():
+        return float(c_sc @ x) - float(d_sc @ np.log(x)) - log_const
+
+    def header():
+        if verbose:
+            _ipm_progress_header(
+                f"Log-det IPM (layer d={layer}, target={mu_target:.3e}, "
+                f"neighborhood={neighborhood})", data.m, data.n,
+                labels=["it", "dobj", "mu", "rate", "p_feas", "d_feas"])
+
+    region, mu = _logdet_mu(d_sc, float(x @ s), c_hat, LD_list, b_lv)
+    mu0 = mu
+    prev_mu = None
+    no_progress = 0
+    status = "iter_limit"
+    it = 0
+    mu_path = [rec_mu(mu)]
+    header()
+
+    while it < max_iter:
+        p_res, d_res = residuals()
+        xs_sum = float(x @ s)
+        region, mu = _logdet_mu(d_sc, xs_sum, c_hat, LD_list, b_lv)
+        gap = xs_sum - sum_d_sc
+        if verbose:
+            d_dobj, d_mu, d_p, d_d = _recover_display(
+                scaling, odata, x, y, s, dobj_scaled(), mu)
+            _ipm_progress_line(it, d_dobj, d_mu,
+                               None if prev_mu is None else mu / prev_mu,
+                               d_p, d_d)
+        # Stop only in the final phase: the gap x^T s - sum(d) vanishes at
+        # every region boundary when all coordinates are weighted (the free
+        # coordinates then hold exactly the not-yet-fixed weight mass), so a
+        # gap-only test would accept a point one layer short of LD^D.  The
+        # phase (layer) rather than the region is the right marker: in the
+        # degenerate all-weighted case the final region SR^D has zero width
+        # and the region can report D-1 at the boundary.
+        if (layer == D and gap <= tol_opt * (1.0 + _LOGDET_SLACK)
+                and p_res <= tol_feas and d_res <= tol_feas):
+            status = "optimal"
+            break
+
+        # one target-following iteration (the paper's long step)
+        # sigma schedule: target-following, except in the final phase within
+        # a factor 1/s_min of the target, where sigma is pinned at s_min so
+        # the iterate dives *through* the target (a fixed-sigma long step, as
+        # in a standard LP self-dual IPM).  Approaching the final target
+        # asymptotically from above would leave the gap frozen just above
+        # tol_opt whenever the neighborhood caps the step below 1.  The dive
+        # must not apply to the intermediate waypoints: a dive through an
+        # unreachable target (the degenerate all-weighted waypoint c_hat^D at
+        # the zero-width region boundary) would stall the descent.  The
+        # narrow 2-norm ball cannot absorb the long sigma = 0.1 steps (the
+        # landing exits the ball and the next step collapses), so it uses a
+        # tighter centering floor -- sigma >= 0.5 keeps full steps inside
+        # N_2(theta); a user-specified sigma_min above it is honored.
+        s_min = max(sigma_min, 0.5) if neighborhood == "narrow" else sigma_min
+        sigma = (s_min if layer == D and mu <= mu_target / s_min
+                 else min(max(mu_target / mu, s_min), 1.0))
+        t = np.full(data.n, sigma * mu)
+        if layer == D:
+            # final phase: LD^D is the fixed set for good (in the degenerate
+            # all-weighted case the region never reaches D, so the fixed set
+            # is pinned rather than read off the region)
+            idx = LD_list[D - 1]
+            t[idx] = d_sc[idx]
+        elif region > 0:
+            idx = LD_list[region - 1]
+            t[idx] = d_sc[idx]
+        rc = t - x * s
+        try:
+            dx, dy, ds, _ = _newton_direction(data, x, y, s, rc)
+        except NumericalError:
+            status = ("optimal"
+                      if (layer == D and _numerically_optimal(
+                              gap, p_res, d_res, tol_opt, tol_feas))
+                      else "numerical_error")
+            break
+        alpha = _logdet_step_to_neighborhood(d_sc, c_hat, LD_list, b_lv,
+                                             x, s, dx, ds,
+                                             neighborhood, beta, theta)
+        if alpha < _LOGDET_ALPHA_FLOOR:
+            # Safeguard: a forward sigma = 1 (centering) step toward the path
+            # target, the logdet analog of _center_lp.  The aggressive
+            # sigma = sigma_min schedule has no corrector, so the iterate can
+            # drift to the edge of the neighborhood (typical with the narrow
+            # ball), where the backtracked target step collapses; shrinking
+            # the step would only return to the current point, hence the
+            # forward step capped only by positivity.
+            t_c = np.full(data.n, mu)
+            if layer == D:
+                t_c[LD_list[D - 1]] = d_sc[LD_list[D - 1]]
+            elif region > 0:
+                t_c[LD_list[region - 1]] = d_sc[LD_list[region - 1]]
+            try:
+                dx, dy, ds, _ = _newton_direction(data, x, y, s, t_c - x * s)
+            except NumericalError:
+                status = ("optimal"
+                          if (layer == D and _numerically_optimal(
+                                  gap, p_res, d_res, tol_opt, tol_feas))
+                          else "numerical_error")
+                break
+            amax = min(_alpha_max(x, dx), _alpha_max(s, ds))
+            alpha = 1.0 if not np.isfinite(amax) else min(1.0, 0.99 * amax)
+            if alpha <= _MIN_STEP:
+                status = ("optimal"
+                          if (layer == D and _numerically_optimal(
+                                  gap, p_res, d_res, tol_opt, tol_feas))
+                          else "numerical_error")
+                break
+        x = x + alpha * dx
+        y = y + alpha * dy
+        s = s + alpha * ds
+
+        mu_old = mu
+        xs_sum = float(x @ s)
+        region, mu = _logdet_mu(d_sc, xs_sum, c_hat, LD_list, b_lv)
+        if not np.isfinite(mu) or mu <= 0.0:
+            status = "numerical_error"
+            break
+        mu_path.append(rec_mu(mu))
+
+        # advance the layer: mu has reached the current waypoint (a large
+        # step may cross more than one layer at once)
+        advanced = False
+        while layer < D and mu <= waypoints[layer] * (1.0 + _LOGDET_SLACK):
+            layer += 1
+            advanced = True
+        if advanced:
+            mu_target = waypoints[layer] if layer < D else mu_final
+            mu0 = mu            # floor reference for the new phase
+            prev_mu = None
+            no_progress = 0
+            header()
+
+        if _no_progress(mu, mu_old, mu0):
+            no_progress += 1
+            if no_progress >= no_progress_k:
+                p_res, d_res = residuals()
+                status = ("optimal"
+                          if (layer == D and _numerically_optimal(
+                                  xs_sum - sum_d_sc, p_res, d_res,
+                                  tol_opt, tol_feas))
+                          else "no_progress")
+                break
+        else:
+            no_progress = 0
+        prev_mu = mu
+        it += 1
+
+    # ---- recover the final iterate to the original coordinates --------------
+    xs_sum = float(x @ s)
+    region, mu = _logdet_mu(d_sc, xs_sum, c_hat, LD_list, b_lv)
+    gap = xs_sum - sum_d_sc
+    fixed_count = (int(LD_list[D - 1].size) if layer == D
+                   else (int(LD_list[region - 1].size) if region > 0 else 0))
+    if scaling is not None:
+        x_o = scaling.recover_x(x)
+        y_o = scaling.recover_y(y)
+        s_o = scaling.recover_s(s)
+        gap_o = scaling.recover_scale(gap)
+        mu_o = scaling.recover_mu(mu)
+        p_res = float(np.linalg.norm(odata.b - odata.A_matvec(x_o)))
+        d_res = float(np.linalg.norm(odata.c - odata.AT_matvec(y_o) - s_o))
+    else:
+        x_o, y_o, s_o = x, y, s
+        gap_o, mu_o = gap, mu
+        p_res, d_res = residuals()
+    ld = d > 0.0
+    if np.any(ld):
+        objective = float(c_orig @ x_o) - float(d[ld] @ np.log(x_o[ld]))
+    else:
+        objective = float(c_orig @ x_o)
+    p_rel, d_rel, _ = _scaled_errors(odata, x_o, y_o, s_o)
+    gap_rel = gap_o / (1.0 + abs(float(c_orig @ x_o))
+                       + abs(float(b_orig @ y_o)) + float(d.sum()))
+
+    return LogdetResult(x=x_o, y=y_o, s=s_o, mu=mu_o, gap=gap_o,
+                        objective=objective, status=status, iterations=it,
+                        phase1_iterations=e.iterations + ascent_iters,
+                        fixed_count=fixed_count, primal_res=p_res,
+                        dual_res=d_res, primal_rel=p_rel, dual_rel=d_rel,
+                        gap_rel=gap_rel, mu_path=mu_path)

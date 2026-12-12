@@ -4,14 +4,105 @@ Two primal-dual interior-point solvers for a standard-form linear program,
 
 $$\min_x\ c^\top x \quad\text{s.t.}\quad Ax=b,\ x\ge0,$$
 
-and its dual $\max_{y,s}\ b^\top y$ s.t. $A^\top y+s=c$, $s\ge0$.
+and its dual $\max_{y,s}\ b^\top y$ s.t. $A^\top y+s=c$, $s\ge0$, plus a layered
+path-following solver for the LP with weighted log terms in the objective.
 
 | function | what it does | starting point |
 |---|---|---|
 | `embedding_ipm` | homogeneous self-dual embedding (Ye–Todd–Mizuno); finds a feasible point or an optimal point, and certifies infeasibility/unboundedness | not needed |
 | `feasible_ipm` | given-start predictor-corrector IPM; drives a (near-)feasible point to optimality | required (`x0, y0, s0`) |
+| `logdet_ipm` | LP with log terms in the objective, $\min c^\top x-\sum_j d_j\log x_j$ s.t. $Ax=b$, $x\ge0$, by the layered long-step algorithm of Tsuchiya–Xia (2007) | not needed |
 
 The two compose as a two-phase pipeline (§ below). Each also works standalone.
+
+---
+
+## Log-det LP: `logdet_ipm`
+
+Solves the LP with weighted log terms in the objective,
+
+$$\min_x\ c^\top x - \sum_{j} d_j\log x_j \quad\text{s.t.}\quad Ax=b,\ x\ge0,$$
+
+the LP specialization ($N_i=1$, NT direction) of the weighted determinant
+maximization problem, by the layered long-step path-following algorithm of
+Tsuchiya & Xia (2007). `d` (length `n`) is the log-term weight vector aligned
+with `x`/`c`: `d_j > 0` means coordinate `j` carries $d_j\log x_j$, is kept
+strictly interior, and satisfies $x_js_j=d_j$ at the optimum (KKT); `d_j = 0`
+means an ordinary LP coordinate with $x_js_j=0$. `d >= 0` is required (a
+negative weight makes the objective nonconvex — `ValueError`); `d == 0`
+reduces to the plain LP and runs the existing `embedding_ipm` → `feasible_ipm`
+pipeline, so `logdet_ipm` is a drop-in for LP as well.
+
+The algorithm runs in three phases:
+
+1. **Phase I** — the HSD embedding finds a feasible point; since it only
+   certifies feasibility near optimality, the point is then climbed back up
+   the ordinary central path to $\mu=\hat c^1(1+\texttt{phase1\_margin})$,
+   strictly above the largest weight.
+2. **Phase II-a** — layer descent: target-following along the extended central
+   path through the waypoints $\hat c^1-\delta,\ \hat c^2-\delta,\ \ldots$,
+   one per *distinct* positive weight value (equal weights form one group and
+   one layer), fixing one weight group per layer.
+3. **Phase II-b** — the final region: a standard LP long-step IPM on the
+   unweighted coordinates with the weighted ones kept at complementarity
+   $d_j$. No polishing/crossover (the optimum is interior on every weighted
+   coordinate). When *every* coordinate is weighted (pure log-det) the final
+   region has zero width and the last group is fixed exactly at the boundary
+   $\hat c^D$.
+
+All returned quantities are in the original problem's coordinates.
+
+```python
+from lp_solver import logdet_ipm
+
+d = np.zeros(n)          # log weights: d_j > 0 on the coordinates with log terms
+d[[0, 2, 5]] = [2.0, 1.0, 0.5]
+r = logdet_ipm(None, A_sparse, None, b, c, d)
+assert r.status == "optimal"
+print("objective:", r.objective)    # c^T x - sum(d * log x)
+print("gap:", r.gap)                # x^T s - sum(d)
+```
+
+`logdet_ipm(...) -> LogdetResult` with fields:
+
+| field | meaning |
+|---|---|
+| `x, y, s` | primal/dual solution (`None` when infeasible); $x>0$ on the weighted coordinates, $s_j=d_j/x_j$ there |
+| `mu` | final extended normalized gap (its region's Eq (7) value, original coordinates) |
+| `gap` | complementarity gap $x^\top s - \sum d$ |
+| `objective` | $c^\top x - \sum_j d_j\log x_j$ |
+| `status` | `"optimal"`, `"primal_infeasible"`, `"dual_infeasible"`, `"no_progress"`, `"numerical_error"`, `"iter_limit"` |
+| `iterations` | Phase II iterations |
+| `phase1_iterations` | embedding + ascent iterations |
+| `fixed_count` | $\lvert LD^d\rvert$ of the final iterate (weights "passed") |
+| `primal_res`, `dual_res` | raw residuals in original coordinates |
+| `primal_rel`, `dual_rel` | DIMACS-style scaled residuals |
+| `gap_rel` | $\texttt{gap}/(1+\lvert c^\top x\rvert+\lvert b^\top y\rvert+\sum d)$ |
+| `mu_path` | the recovered extended gap after every Phase II step (plus the start), for tests of the layer crossing |
+
+Parameters (on top of the usual `tol_opt, tol_feas, max_iter, row0,
+preprocess, rank_tol, verbose`):
+
+| parameter | default | meaning |
+|---|---|---|
+| `neighborhood` | `"wide"` | `"wide"` ($\mathcal N_{-\infty}$ with `beta`, the paper's long-step default) or `"narrow"` ($\mathcal N_2$ with `theta`) |
+| `beta` | `0.5` | wide-neighborhood width (one-sided bounds $x_js_j\ge d_j-\beta\mu$, $\ge(1-\beta)\mu$) |
+| `theta` | `0.25` | narrow-neighborhood width ($\lVert xs-t\rVert_2\le\theta\mu$) |
+| `sigma_min` | `0.1` | centering floor in $\sigma=\operatorname{clip}(\mu_{\text{target}}/\mu, \sigma_{\min}, 1)$; the narrow neighborhood uses an internal floor of `0.5` (a 2-norm ball cannot absorb $\sigma=0.1$ long steps) |
+| `phase1_margin` | `0.5` | Phase I climbs to $\mu=\hat c^1(1+\texttt{phase1\_margin})$ |
+| `layer_delta` | `0.1` | layer waypoints are $\hat c^d-\delta$ with $\delta=\texttt{layer\_delta}\cdot\min_d(\hat c^d-\hat c^{d+1})$ |
+| `no_progress_k` | `20` | stall iterations before `"no_progress"` |
+
+**Notes.** With `preprocess=True` (default) the solver works in the normalized/
+equilibrated coordinates and the weights interact with scaling as
+$d_{\text{sc}}=d/(b_{\text{norm}}\,c_{\text{norm}})$ — the scaled problem's KKT
+$x_js_j=d_{\text{sc},j}$ recovers to $x_j^{\text{orig}}s_j^{\text{orig}}=d_j$
+exactly. The extended central path is piecewise: for $\mu>\hat c^1$ it is the
+ordinary LP central path; as $\mu$ descends through the sorted distinct weights
+the coordinates are fixed one group at a time, and once fixed their
+complementarity stays at $d_j$ forever. The optimality condition is
+$x_js_j=d_j$ on the weighted coordinates and $x_js_j=0$ elsewhere, with the
+primal-dual gap $x^\top s-\sum_j d_j(1+\log x_js_j)\to0$.
 
 ---
 
@@ -90,10 +181,13 @@ print("objective:", float(c @ r.x))
 | `tau`, `theta` | embedding scalars |
 | `iterations` | iterations taken |
 | `primal_res`, `dual_res` | residuals (`‖b−Ax‖`, `‖c−Aᵀy−s‖`) |
+| `primal_rel`, `dual_rel`, `gap_rel` | DIMACS-style residuals relative to the data scale (meaningful on badly-scaled problems) |
+| `polished` | `True` when the point was crossed over to a vertex by basis identification |
 | `to_feasible_start()` | returns `(x0, y0, s0)` usable by `feasible_ipm` (only for `feasible_point`/`optimal`) |
 
 `feasible_ipm(...) -> IPMResult` with fields `x, y, s, mu, status, iterations, primal_res,
-dual_res`, where `status ∈ {"optimal", "no_progress", "numerical_error", "iter_limit"}`.
+dual_res, primal_rel, dual_rel, gap_rel, polished`, where `status ∈ {"optimal",
+"no_progress", "numerical_error", "iter_limit"}`.
 
 ### Status codes
 
@@ -181,6 +275,8 @@ problem's coordinates.
 | `preprocess` | `True` | normalize + equilibrate + remove dependent rows (§ below) |
 | `rank_tol` | `1e-8` | relative tolerance for dependent-row removal |
 | `aggressive` | `False` | Mehrotra only: classic `0.9995` boundary step (fewer iterations, no polynomial guarantee) |
+| `adaptive` | `False` | start Mehrotra/wide, warm-restart MTY/narrow on a stall instead of `"no_progress"` |
+| `polish` | `True` | crossover a converged point to a true vertex (basis identification + bounded simplex); skipped for `m > 1000` |
 | `verbose` | `False` | print per-iteration progress |
 | `gamma`, `theta_pred`, `theta_corr` | `0.5, 0.5, 0.25` | neighborhood widths |
 | `no_progress_k` | `20` | iterations without gap improvement before `"no_progress"` |
@@ -293,6 +389,17 @@ The algorithms in `lp_solver.py` follow the treatments in the references below.
 - M. Salahi, J. Peng, and T. Terlaky, "On Mehrotra-type predictor-corrector algorithms," *SIAM
   Journal on Optimization* 18(4):1377–1397, 2007. — the safeguarded variant used when
   `aggressive=False`.
+
+**Log-det LP (`logdet_ipm`)**
+
+- T. Tsuchiya and Y. Xia, "An extension of the standard polynomial-time primal-dual
+  path-following algorithm to the weighted determinant maximization problem with semidefinite
+  constraints," *Pacific Journal of Optimization* 3(1):165–182, 2007. — the layered long-step
+  algorithm behind `logdet_ipm` (its LP specialization, $N_i=1$, NT direction).
+- T. Fushiki, S. Horiuchi, and T. Tsuchiya, "A maximum likelihood approach to density
+  estimation with semidefinite programming," *Neural Computation* 18(11):2777–2812, 2006. — the
+  two-stage (ordinary path, then log-det path) idea that the Phase-I ascent / Phase-II descent
+  follow.
 
 **Linear algebra**
 

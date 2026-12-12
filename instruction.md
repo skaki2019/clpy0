@@ -5,6 +5,8 @@
 - Create two Primal-dual interior point algorithm solvers with Nesterov-Todd direction
   - a feasible Primal-dual interior algorithms
   - A primal-dual embedding to find a feasible solution with dual gap = $mu$
+- A layered long-step path-following solver for the LP with log terms in the objective,
+  $\min c_l^\top x_l - \sum_j d_j \log x_{l,j}$ (`logdet_ipm`, Tsuchiya–Xia 2007)
 - First find a feasible solution with duality gap $mu > 0$ and use a feasible interior-point algorithm to find an optimal solution.
 - Input:
   - $x_l$: linear variable: constraints can be diagonal, sparse, or dense, or mix of them
