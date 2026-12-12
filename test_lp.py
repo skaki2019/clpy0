@@ -7,7 +7,6 @@ from lp_solver import (feasible_ipm, embedding_ipm, LPData, logdet_ipm,
                        feasible_ipm_sdp, _logdet_levels, _logdet_mu,
                        _logdet_center, _logdet_in_neighborhood, _preprocess,
                        _svec, _smat, _sdp_nt_scaling, _sdp_mu)
-
 try:
     import cvxpy as _cp
 except ImportError:  # pragma: no cover - SDP reference tests skipped
@@ -708,6 +707,212 @@ def test_sdp_embedding_validation():
     print("sdp_embedding_validation OK")
 
 
+# ---------------------------------------------------------------------------
+# Log-det LP (log terms on the LP variables) with SDP blocks
+# ---------------------------------------------------------------------------
+
+def _random_logdet_sdp(m, n_l, sizes, seed):
+    """Random feasible-by-construction instance: x_true > 0 (log terms
+    defined), X_true = I + Q Q^T PSD (Gram), 4 distinct weight levels."""
+    rng = np.random.default_rng(seed)
+    x_true = rng.uniform(0.5, 2.0, size=n_l)
+    c_l = rng.uniform(0.5, 3.0, size=n_l)
+    A_l = sparse.random(m, n_l, density=0.4, random_state=rng, format="csr")
+    A_l.data = rng.uniform(0.5, 2.0, size=A_l.data.size)
+    A_sdp, C_list, X_true = [], [], []
+    b = np.asarray(A_l @ x_true).ravel()
+    for p in sizes:
+        nk = p * (p + 1) // 2
+        Ak = rng.standard_normal((m, nk))
+        Ck = rng.standard_normal((p, p))
+        Ck = (Ck + Ck.T) / 2
+        Ck = Ck @ Ck.T + 0.5 * np.eye(p)      # PSD C
+        Q = rng.standard_normal((p, p))
+        Xk = np.eye(p) + Q @ Q.T              # Gram: PSD by construction
+        A_sdp.append(Ak)
+        C_list.append(Ck)
+        X_true.append(Xk)
+        b += Ak @ _svec(Xk)
+    levels = np.array([2.0, 1.0, 0.4, 0.1])
+    d = np.zeros(n_l)
+    d[:4] = levels
+    d[4:] = np.where(rng.random(n_l - 4) < 0.6,
+                     levels[rng.integers(0, 4, size=n_l - 4)], 0.0)
+    c = np.concatenate([c_l] + [_svec(Ck) for Ck in C_list])
+    return A_l, A_sdp, b, c, d, x_true, X_true, C_list
+
+
+def _cvxpy_logdet_sdp_ref(m, n_l, sizes, A_l, A_sdp, b, c_l, C_list, d):
+    x = _cp.Variable(n_l, nonneg=True)
+    Xs = [_cp.Variable((p, p), PSD=True) for p in sizes]
+    cons = []
+    for i in range(m):
+        expr = A_l[i] @ x
+        for Ak, Xk in zip(A_sdp, Xs):
+            expr = expr + _cp.trace(_smat(Ak[i]) @ Xk)
+        cons.append(expr == b[i])
+    obj = _cp.Minimize(
+        c_l @ x
+        + sum(_cp.trace(Ck @ Xk) for Ck, Xk in zip(C_list, Xs))
+        + (-d[d > 0] @ _cp.log(x[d > 0]) if np.any(d > 0) else 0.0))
+    prob = _cp.Problem(obj, cons)
+    prob.solve(solver=_cp.SCS, eps=1e-9)
+    return prob.value
+
+
+def _check_logdet_sdp_kkt(r, A_l, A_sdp, b, c, d, sizes):
+    assert r.status == "optimal", r.status
+    data = LPData(b, c, None, A_l, None, A_sdp=A_sdp, sdp_sizes=sizes)
+    xa = np.concatenate([r.x] + [_svec(Xk) for Xk in r.X])
+    sa = np.concatenate([r.s] + [_svec(Sk) for Sk in r.S])
+    assert np.linalg.norm(b - data.A_matvec(xa)) <= 1e-5
+    assert np.linalg.norm(c - data.AT_matvec(r.y) - sa) <= 1e-5
+    ld = d > 0
+    assert np.all(r.x > 0.0)
+    assert np.allclose(r.x[ld] * r.s[ld], d[ld], atol=1e-5)
+    assert np.all(r.x[~ld] * r.s[~ld] <= 1e-5)
+    for Xk, Sk in zip(r.X, r.S):
+        assert np.linalg.eigvalsh(Xk)[0] >= -1e-7
+        assert np.linalg.eigvalsh(Sk)[0] >= -1e-7
+        _, _, _, _, ev = _sdp_nt_scaling(Xk, Sk)
+        assert np.max(ev) <= 1e-5, np.max(ev)
+    assert r.fixed_count == int(ld.sum())
+
+
+def test_logdet_sdp_closed_form():
+    # x = b_l forced (diagonal block) and X = B forced (SDP block [0; I]):
+    # x = b_l, s_j = d_j / b_l,j on LD else 0, X = B, S = 0, y = [c_l - s; svec(C)]
+    n_l = 5
+    b_l = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+    c_l = np.array([-1.0, 1.0, 0.5, 2.0, -0.5])
+    d = np.zeros(n_l)
+    d[[0, 2, 4]] = [2.0, 1.0, 0.5]
+    B = np.array([[1.5, 0.2], [0.2, 0.8]])
+    C = np.array([[0.5, -0.1], [-0.1, 1.0]])
+    A_sdp = np.vstack([np.zeros((n_l, 3)), np.eye(3)])
+    b = np.concatenate([b_l, _svec(B)])
+    c = np.concatenate([c_l, _svec(C)])
+    r = logdet_ipm(A_diag=np.ones(n_l), A_sparse=None, A_dense=None, b=b, c=c,
+                   d=d, A_sdp=A_sdp, sdp_sizes=[2], preprocess=False)
+    assert r.status == "optimal", r.status
+    s_true = d / b_l
+    assert np.allclose(r.x, b_l, atol=1e-6)
+    assert np.allclose(r.s, s_true, atol=1e-6)
+    assert np.allclose(r.X[0], B, atol=1e-6)
+    assert np.max(np.abs(r.S[0])) <= 1e-6
+    assert np.allclose(r.y[:n_l], c_l - s_true, atol=1e-6)
+    assert np.allclose(r.y[n_l:], _svec(C), atol=1e-6)
+    assert abs(r.gap) <= 1e-6
+    obj_true = (float(c_l @ b_l) - float(d[d > 0] @ np.log(b_l[d > 0]))
+                + float(np.sum(C * B)))
+    assert abs(r.objective - obj_true) <= 1e-6
+    # all-weighted LP part + SDP blocks: the SDP blocks keep the final region
+    # non-degenerate and the solver must still converge
+    d_all = np.array([2.0, 0.7, 0.7, 1.3, 4.0])
+    r2 = logdet_ipm(A_diag=np.ones(n_l), A_sparse=None, A_dense=None, b=b, c=c,
+                    d=d_all, A_sdp=A_sdp, sdp_sizes=[2], preprocess=False)
+    assert r2.status == "optimal", r2.status
+    assert r2.fixed_count == n_l
+    assert np.allclose(r2.s, d_all / b_l, atol=1e-6)
+    assert np.allclose(r2.X[0], B, atol=1e-6)
+    print("logdet_sdp_closed_form OK")
+
+
+def test_logdet_sdp_random_vs_cvxpy():
+    if _cp is None:
+        print("logdet_sdp_random_vs_cvxpy SKIPPED (cvxpy not installed)")
+        return
+    for seed in (0, 1):
+        A_l, A_sdp, b, c, d, x_true, X_true, C_list = \
+            _random_logdet_sdp(12, 10, [2, 3], seed)
+        f_ref = _cvxpy_logdet_sdp_ref(12, 10, [2, 3], A_l, A_sdp, b, c[:10],
+                                      C_list, d)
+        r = logdet_ipm(None, A_l, None, b, c, d, A_sdp=A_sdp, sdp_sizes=[2, 3],
+                       preprocess=False)
+        _check_logdet_sdp_kkt(r, A_l, A_sdp, b, c, d, [2, 3])
+        assert abs(r.objective - f_ref) <= 1e-4, (r.objective, f_ref)
+        ld = d > 0
+        obj_xtrue = (float(c[:10] @ x_true)
+                     - float(d[ld] @ np.log(x_true[ld]))
+                     + sum(float(np.sum(Ck * Xk))
+                           for Ck, Xk in zip(C_list, X_true)))
+        assert r.objective <= obj_xtrue + r.gap + 1e-8
+        # narrow also converges
+        r2 = logdet_ipm(None, A_l, None, b, c, d, A_sdp=A_sdp,
+                        sdp_sizes=[2, 3], preprocess=False,
+                        neighborhood="narrow")
+        _check_logdet_sdp_kkt(r2, A_l, A_sdp, b, c, d, [2, 3])
+        assert abs(r2.objective - f_ref) <= 1e-4
+    print("logdet_sdp_random_vs_cvxpy OK")
+
+
+def test_logdet_sdp_layer_crossing():
+    A_l, A_sdp, b, c, d, x_true, X_true, C_list = \
+        _random_logdet_sdp(12, 10, [2, 3], 2)
+    r = logdet_ipm(None, A_l, None, b, c, d, A_sdp=A_sdp, sdp_sizes=[2, 3],
+                   preprocess=False)
+    _check_logdet_sdp_kkt(r, A_l, A_sdp, b, c, d, [2, 3])
+    c_hat, _, _ = _logdet_levels(d)
+    delta = 0.1 * float(np.min(c_hat[:-1] - c_hat[1:]))
+    path = np.array(r.mu_path)
+    first = []
+    for w in c_hat:
+        hit = np.flatnonzero(path <= w - delta)
+        assert hit.size > 0, f"never reached mu <= {w - delta}"
+        first.append(int(hit[0]))
+    assert first == sorted(first), first
+    assert path[-1] <= c_hat[-1] - delta
+    print("logdet_sdp_layer_crossing OK")
+
+
+def test_logdet_sdp_reduces_to_plain():
+    # d == 0: the layered solver reduces to the plain LP + SDP pipeline
+    if _cp is None:
+        print("logdet_sdp_reduces_to_plain SKIPPED (cvxpy not installed)")
+        return
+    A_l, A_sdp, b, c, d, x_true, X_true, C_list = \
+        _random_logdet_sdp(12, 10, [2, 3], 6)
+    f_ref = _cvxpy_logdet_sdp_ref(12, 10, [2, 3], A_l, A_sdp, b, c[:10],
+                                  C_list, np.zeros(10))
+    r = logdet_ipm(None, A_l, None, b, c, np.zeros(10), A_sdp=A_sdp,
+                   sdp_sizes=[2, 3], preprocess=False)
+    assert r.status == "optimal", r.status
+    assert abs(r.objective - f_ref) <= 1e-4, (r.objective, f_ref)
+    print("logdet_sdp_reduces_to_plain OK")
+
+
+def test_logdet_sdp_robustness():
+    A_l, A_sdp, b, c, d, x_true, X_true, C_list = \
+        _random_logdet_sdp(12, 10, [2, 3], 5)
+    r = logdet_ipm(None, A_l, None, b, c, d, A_sdp=A_sdp, sdp_sizes=[2, 3],
+                   preprocess=False)
+    _check_logdet_sdp_kkt(r, A_l, A_sdp, b, c, d, [2, 3])
+    # no NaNs, finite objective, verbose runs
+    assert not np.any(np.isnan(r.x)) and not np.any(np.isnan(r.X[0]))
+    assert np.isfinite(r.objective)
+    r2 = logdet_ipm(None, A_l, None, b, c, d, A_sdp=A_sdp, sdp_sizes=[2, 3],
+                    preprocess=False, verbose=True)
+    assert r2.status == "optimal"
+    # max_iter honored
+    r3 = logdet_ipm(None, A_l, None, b, c, d, A_sdp=A_sdp, sdp_sizes=[2, 3],
+                    preprocess=False, max_iter=2)
+    assert r3.iterations <= 2
+    # preprocessing is not supported with SDP blocks
+    try:
+        logdet_ipm(None, A_l, None, b, c, d, A_sdp=A_sdp, sdp_sizes=[2, 3])
+        raise AssertionError("expected ValueError for preprocess=True")
+    except ValueError:
+        pass
+    # d must match the LP part only
+    try:
+        logdet_ipm(None, A_l, None, b, c, np.zeros(c.size), A_sdp=A_sdp,
+                   sdp_sizes=[2, 3], preprocess=False)
+        raise AssertionError("expected ValueError for d sized n")
+    except ValueError:
+        pass
+    print("logdet_sdp_robustness OK")
+
+
 if __name__ == "__main__":
     test_diagonal_only()
     test_sparse_only()
@@ -737,4 +942,9 @@ if __name__ == "__main__":
     test_sdp_embedding_closed_form()
     test_sdp_embedding_infeasible()
     test_sdp_embedding_validation()
+    test_logdet_sdp_closed_form()
+    test_logdet_sdp_random_vs_cvxpy()
+    test_logdet_sdp_layer_crossing()
+    test_logdet_sdp_reduces_to_plain()
+    test_logdet_sdp_robustness()
     print("\nAll tests passed.")

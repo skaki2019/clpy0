@@ -105,6 +105,23 @@ complementarity stays at $d_j$ forever. The optimality condition is
 $x_js_j=d_j$ on the weighted coordinates and $x_js_j=0$ elsewhere, with the
 primal-dual gap $x^\top s-\sum_j d_j(1+\log x_js_j)\to0$.
 
+**SDP blocks.** With `A_sdp`/`sdp_sizes` (and `preprocess=False`), `logdet_ipm`
+solves the mixed problem
+
+$$\min\ c^\top x - \sum_j d_j\log x_j + \sum_k \langle C_k, X_k\rangle \quad\text{s.t.}\quad
+Ax + \sum_k A_k\,\mathrm{svec}(X_k)=b,\quad x\ge0,\ X_k\succeq0,$$
+
+with the log terms acting on the LP variables only.  The layered extended
+central path is measured over the total complementarity
+$x^\top s+\sum_k\mathrm{tr}(X_kS_k)$: the fixed weighted coordinates keep
+$x_js_j=d_j$, and the free part (unweighted LP coordinates plus all SDP
+blocks, $p_k$ free dimensions each) rides at $\mu$; Phase I uses the SDP-aware
+homogeneous embedding plus the ordinary-path ascent, and the SDP blocks use
+the dense-column NT direction.  `d` must match the LP part only (length
+$n_l$).  The SDP blocks are returned in the `X`/`S` fields of `LogdetResult`.
+With `d == 0` this reduces to the plain LP + SDP pipeline
+(`embedding_ipm` → `feasible_ipm`).
+
 ---
 
 ## SDP blocks: `feasible_ipm_sdp`

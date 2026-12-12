@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 from scipy import sparse
-from scipy.linalg import cho_factor, cho_solve, qr, solve_triangular
+from scipy.linalg import cho_factor, cho_solve, eigvalsh, qr, solve_triangular
 from scipy.sparse.linalg import splu
 
 try:  # optional: CHOLMOD sparse Cholesky (scikit-sparse)
@@ -133,6 +133,9 @@ class LogdetResult:
     primal_rel: float      # DIMACS-style scaled residuals
     dual_rel: float
     gap_rel: float
+    X: list = field(default_factory=list)   # SDP blocks of the solution
+                                            # (empty for the LP-only solver)
+    S: list = field(default_factory=list)
     mu_path: list = field(default_factory=list)
 
 
@@ -1807,16 +1810,19 @@ _LOGDET_SLACK = 1e-8
 _LOGDET_ALPHA_FLOOR = 0.05
 
 
-def _logdet_levels(d):
+def _logdet_levels(d, dim_extra=0):
     """Levels of the weighted log-det LP for a weight vector ``d``.
 
     Returns ``(c_hat, LD_list, b)`` (Eqs (4)/(6) of the paper): the distinct
     positive weight values ``c_hat`` sorted decreasing, the nested fixed sets
     ``LD_list[k] = {j : d_j >= c_hat[k]}``, and the region bounds
     ``b = [inf, b_1, ..., b_D, sum(d)]`` with
-    ``b_k = sum_{j in LD^k} d_j + c_hat[k] * (n - |LD^k|)`` (b_0 = inf,
-    b_{D+1} = sum(d)).  Region d of a feasible point is the largest d with
-    ``x^T s <= b_d``, i.e. its fixed set is ``LD^d``.
+    ``b_k = sum_{j in LD^k} d_j + c_hat[k] * (n - |LD^k| + dim_extra)``
+    (b_0 = inf, b_{D+1} = sum(d)).  Region d of a feasible point is the
+    largest d with ``x^T s <= b_d``, i.e. its fixed set is ``LD^d``.
+    ``dim_extra`` adds free dimensions that carry no log weights (SDP blocks
+    riding along at mu): the total complementarity is
+    ``x^T s + sum tr(X_k S_k)`` over ``n + dim_extra`` free slots.
     """
     d = np.asarray(d, dtype=float).ravel()
     n = d.size
@@ -1827,32 +1833,34 @@ def _logdet_levels(d):
     b[0] = np.inf
     for k in range(D):
         idx = LD_list[k]
-        b[k + 1] = float(d[idx].sum()) + c_hat[k] * (n - idx.size)
+        b[k + 1] = float(d[idx].sum()) + c_hat[k] * (n - idx.size + dim_extra)
     b[D + 1] = float(d.sum())
     return c_hat, LD_list, b
 
 
-def _logdet_mu(d, xs_sum, c_hat, LD_list, b):
+def _logdet_mu(d, xs_sum, c_hat, LD_list, b, dim_extra=0):
     """Region index and extended normalized gap of a point with total
-    complementarity ``x^T s = xs_sum`` (Eq (7) of the paper).
+    complementarity ``x^T s (+ sum tr(X S)) = xs_sum`` (Eq (7) of the paper).
 
     The region is the largest ``r`` with ``xs_sum <= b_r`` (b_0 = inf).  In
     region r the fixed set is ``LD^r`` and
-    ``mu = (xs_sum - sum_{j in LD^r} d_j) / (n - |LD^r|)``; in the degenerate
-    final region where every coordinate is weighted (n - |LD^D| = 0) the
-    fallback ``mu = (xs_sum - sum(d)) / n`` is used.
+    ``mu = (xs_sum - sum_{j in LD^r} d_j) / (n - |LD^r| + dim_extra)``; in
+    the degenerate final region where every coordinate is weighted and there
+    are no extra dimensions the fallback ``mu = (xs_sum - sum(d))/n`` is
+    used.  ``dim_extra`` counts free dimensions without log weights (SDP
+    blocks).
     """
     d = np.asarray(d, dtype=float).ravel()
     n = d.size
     D = c_hat.size
     if D == 0:
-        return 0, (xs_sum / n if n else 0.0)
+        return 0, (xs_sum / (n + dim_extra) if n + dim_extra else 0.0)
     # b[1:D+1] is decreasing; region = D - (count of b_k >= xs_sum)
     region = D - int(np.searchsorted(b[1:D + 1][::-1], xs_sum, side="left"))
     if region == 0:
-        return 0, xs_sum / n
+        return 0, xs_sum / (n + dim_extra)
     idx = LD_list[region - 1]
-    n_free = n - idx.size
+    n_free = n - idx.size + dim_extra
     if n_free > 0:
         return region, (xs_sum - float(d[idx].sum())) / n_free
     return region, (xs_sum - float(d.sum())) / n
@@ -1979,7 +1987,7 @@ def logdet_ipm(A_diag, A_sparse, A_dense, b, c, d, *,
                neighborhood="wide", beta=0.5, theta=0.25,
                sigma_min=0.1, phase1_margin=0.5, layer_delta=0.1,
                no_progress_k=20, preprocess=True, rank_tol=1e-8,
-               verbose=False):
+               verbose=False, A_sdp=None, sdp_sizes=None):
     """Solve ``min c^T x - sum_j d_j log x_j  s.t.  A x = b, x >= 0``.
 
     The LP specialization (N_i = 1, NT direction) of the layered long-step
@@ -2013,16 +2021,21 @@ def logdet_ipm(A_diag, A_sparse, A_dense, b, c, d, *,
     are in the original problem's coordinates.  ``max_iter`` budgets Phase II;
     the Phase-I embedding inherits ``tol_opt, tol_feas, max_iter, preprocess,
     rank_tol, verbose``.
+
+    **SDP blocks**: with ``A_sdp``/``sdp_sizes`` the problem is
+    ``min c^T x - sum d_j log x_j + sum <C_k, X_k> s.t.
+    A x + sum A_k svec(X_k) = b, x >= 0, X_k >= 0`` -- the log terms act on
+    the LP variables, the SDP blocks ride along on the extended central path
+    at mu (each block contributes p_k free dimensions to the total
+    complementarity ``x^T s + sum tr(X_k S_k)``).  Phase I uses the
+    SDP-aware homogeneous embedding plus the ordinary-path ascent;
+    ``preprocess`` must be ``False``.  The SDP blocks are returned in the
+    ``X``/``S`` fields of :class:`LogdetResult`.
     """
     b_orig = np.array(b, dtype=float, copy=True).ravel()
     c_orig = np.array(c, dtype=float, copy=True).ravel()
     d = np.array(d, dtype=float, copy=True).ravel()
     n = c_orig.size
-    if d.size != n:
-        raise ValueError(f"d has size {d.size} but c has size {n}")
-    if np.any(d < 0.0):
-        raise ValueError("log-term weights d must be >= 0 (a negative weight "
-                         "makes the objective nonconvex)")
     if neighborhood not in ("wide", "narrow"):
         raise ValueError(f"neighborhood must be 'wide' or 'narrow', "
                          f"got {neighborhood!r}")
@@ -2030,6 +2043,25 @@ def logdet_ipm(A_diag, A_sparse, A_dense, b, c, d, *,
         raise ValueError("sigma_min must be in (0, 1]")
     if not 0.0 < layer_delta < 1.0:
         raise ValueError("layer_delta must be in (0, 1)")
+
+    # ---- SDP blocks: layered algorithm over the LP + SDP cone ---------------
+    if A_sdp is not None:
+        if preprocess:
+            raise ValueError("preprocessing is not supported with SDP blocks; "
+                             "pass preprocess=False")
+        return _logdet_sdp(A_diag, A_sparse, A_dense, b_orig, c_orig, d,
+                           A_sdp, sdp_sizes, tol_opt=tol_opt,
+                           tol_feas=tol_feas, max_iter=max_iter, row0=row0,
+                           neighborhood=neighborhood, beta=beta, theta=theta,
+                           sigma_min=sigma_min, phase1_margin=phase1_margin,
+                           layer_delta=layer_delta,
+                           no_progress_k=no_progress_k, verbose=verbose)
+
+    if d.size != n:
+        raise ValueError(f"d has size {d.size} but c has size {n}")
+    if np.any(d < 0.0):
+        raise ValueError("log-term weights d must be >= 0 (a negative weight "
+                         "makes the objective nonconvex)")
 
     # normalization guards (same as _preprocess); the factor is 1 when
     # preprocessing is off
@@ -2510,7 +2542,10 @@ def _sdp_u_columns(Ak, R, p):
 
 def _sdp_alpha_max(X, dX):
     """Largest alpha keeping ``X + alpha dX`` PSD (inf if dX is a PSD
-    direction), from the generalized eigenvalues of ``dX v = -lam X v``."""
+    direction), from the generalized eigenvalues of ``dX v = -lam X v``.
+    Falls back to the generalized eigenproblem (with a tiny shift) when X is
+    numerically singular -- the normal case at a rank-deficient optimum."""
+    p = X.shape[0]
     try:
         L = np.linalg.cholesky(X)
         Y = solve_triangular(L, dX, lower=True)
@@ -2518,7 +2553,18 @@ def _sdp_alpha_max(X, dX):
         M = (M + M.T) / 2.0
         ev = np.linalg.eigvalsh(M)
     except np.linalg.LinAlgError:
-        return 0.0
+        # X is numerically singular (roundoff-negative eigenvalues): use the
+        # generalized eigenproblem with an escalating regularization of X
+        scale = max(float(np.trace(X)) / p, 1e-300)
+        for shift in (1e-12 * scale, 1e-8 * scale, 1e-4 * scale):
+            try:
+                ev = eigvalsh(dX, X + shift * np.eye(p))
+                ev = np.asarray(np.real(ev), dtype=float)
+                break
+            except Exception:
+                continue
+        else:
+            return 0.0
     if ev.size == 0 or ev[0] >= 0.0:
         return np.inf
     return -1.0 / ev[0]
@@ -3411,3 +3457,521 @@ def _embedding_sdp(A_diag, A_sparse, A_dense, b, c, A_sdp, sdp_sizes, *,
                            primal_res=np.inf, dual_res=np.inf,
                            primal_rel=np.inf, dual_rel=np.inf,
                            gap_rel=np.inf)
+
+
+# ---------------------------------------------------------------------------
+# Log-det LP (log terms on the LP variables) with linear SDP blocks
+#
+# The layered long-step path-following algorithm of Tsuchiya & Xia applied to
+# the mixed cone: the weighted LP coordinates follow the extended central
+# path (fixed at x_j s_j = d_j once their layer is passed) while the SDP
+# blocks ride along as free coordinates at mu, contributing p_k free
+# dimensions each to the total complementarity
+#     x^T s + sum tr(X_k S_k).
+# The regions, layers and neighborhoods of logdet_ipm carry over with the
+# total complementarity in place of x^T s; the Newton step is the
+# Nesterov-Todd direction of _newton_direction_sdp (SDP blocks as dense
+# columns), whose complementarity target on the LP part is overridden per
+# coordinate (t_j = d_j fixed, sigma mu free) through ``r_c_l_extra``.
+# ---------------------------------------------------------------------------
+
+def _logdet_ascent_sdp(data, beta, x, y, s, X_list, S_list, mu_up,
+                       max_iter, verbose=False):
+    """Follow the ordinary central path (all coordinates free, including the
+    SDP blocks) *upward* to mu >= mu_up, in the wide ball with gamma = 1 -
+    beta.  The analog of :func:`_logdet_ascent` for the LP + SDP cone."""
+    cfg = _Config("mty", "wide", 1e-8, 1e-8, max_iter,
+                  1.0 - beta, 0.5, 0.25, 20, False)
+    it = 0
+    while it < max_iter:
+        mu = _sdp_mu(data, x, s, X_list, S_list)
+        if mu >= mu_up * (1.0 - _LOGDET_SLACK):
+            return x, y, s, X_list, S_list, it, True
+        dx, dy, ds, dX, dS, _ = _newton_direction_sdp(
+            data, x, y, s, X_list, S_list, mu_up / mu, mu)
+        a = _sdp_step_to_neighborhood(data, x, s, X_list, S_list,
+                                      dx, ds, dX, dS, cfg, "predictor")
+        if a <= _MIN_STEP:
+            return x, y, s, X_list, S_list, it, False
+        x = x + a * dx
+        y = y + a * dy
+        s = s + a * ds
+        X_list = [Xk + a * dXk for Xk, dXk in zip(X_list, dX)]
+        S_list = [Sk + a * dSk for Sk, dSk in zip(S_list, dS)]
+        it += 1
+    mu = _sdp_mu(data, x, s, X_list, S_list)
+    return x, y, s, X_list, S_list, it, mu >= mu_up * (1.0 - _LOGDET_SLACK)
+
+
+def _logdet_sdp_evs(X_list, S_list):
+    """The mu-scale complementarity spectra of the SDP blocks."""
+    evs = []
+    for Xk, Sk in zip(X_list, S_list):
+        _, _, _, _, ev = _sdp_nt_scaling(Xk, Sk)
+        evs.append(ev)
+    return evs
+
+
+def _logdet_sdp_in_neighborhood(d, LD_list, region, mu, x, s, ev_list,
+                                neighborhood, beta, theta):
+    """Extended-path neighborhood for the LP + SDP cone: the fixed weighted
+    LP coordinates are measured against d_j, everything else (free LP
+    coordinates and the SDP block spectra) against mu."""
+    n_l = x.size
+    if neighborhood == "wide":
+        lb = np.full(n_l, (1.0 - beta) * mu)
+        if region > 0:
+            idx = LD_list[region - 1]
+            lb[idx] = d[idx] - beta * mu
+        if np.any(x * s < lb):
+            return False
+        return all(np.all(ev >= (1.0 - beta) * mu) for ev in ev_list)
+    t = np.full(n_l, mu)
+    if region > 0:
+        idx = LD_list[region - 1]
+        t[idx] = d[idx]
+    dev = np.concatenate([x * s - t] + [ev - mu for ev in ev_list])
+    return float(np.linalg.norm(dev)) <= theta * mu
+
+
+def _logdet_sdp_step_to_neighborhood(d, c_hat, LD_list, b_lv, dim_sdp, data,
+                                     x, s, X_list, S_list,
+                                     dx, ds, dX_list, dS_list,
+                                     neighborhood, beta, theta):
+    """Largest alpha <= 1 keeping the candidate strictly positive, every SDP
+    block PSD, and the candidate inside the extended-path neighborhood of its
+    own region (backtracked by 0.5)."""
+    amax = min(_alpha_max(x, dx), _alpha_max(s, ds))
+    for Xk, dXk in zip(X_list, dX_list):
+        amax = min(amax, _sdp_alpha_max(Xk, dXk))
+    for Sk, dSk in zip(S_list, dS_list):
+        amax = min(amax, _sdp_alpha_max(Sk, dSk))
+    a = 1.0 if not np.isfinite(amax) else min(amax, 1.0)
+    while a > _MIN_STEP:
+        xn = x + a * dx
+        sn = s + a * ds
+        if ((xn.size and np.min(xn) <= 0.0)
+                or (sn.size and np.min(sn) <= 0.0)):
+            a *= 0.5
+            continue
+        Xn = [Xk + a * dXk for Xk, dXk in zip(X_list, dX_list)]
+        Sn = [Sk + a * dSk for Sk, dSk in zip(S_list, dS_list)]
+        xs_sum = float(xn @ sn) + sum(float(np.sum(Xk * Sk))
+                                      for Xk, Sk in zip(Xn, Sn))
+        region, mu = _logdet_mu(d, xs_sum, c_hat, LD_list, b_lv,
+                                dim_extra=dim_sdp)
+        if mu > 0.0 and _logdet_sdp_in_neighborhood(
+                d, LD_list, region, mu, xn, sn,
+                _logdet_sdp_evs(Xn, Sn), neighborhood, beta, theta):
+            return a
+        a *= 0.5
+    return 0.0
+
+
+def _logdet_center_sdp(data, d, c_hat, LD_list, b_lv, dim_sdp,
+                       x, y, s, X_list, S_list, neighborhood, beta, theta):
+    """Center the iterate into the extended-path neighborhood with forward
+    sigma = 1 path-target steps (the LP + SDP analog of
+    :func:`_logdet_center`).  The forward steps are capped at 0.5 so a
+    near-optimal handoff with rank-deficient blocks cannot underflow the
+    block complementarity."""
+    for _ in range(8):
+        xs_sum = float(x @ s) + sum(float(np.sum(Xk * Sk))
+                                    for Xk, Sk in zip(X_list, S_list))
+        region, mu = _logdet_mu(d, xs_sum, c_hat, LD_list, b_lv,
+                                dim_extra=dim_sdp)
+        if _logdet_sdp_in_neighborhood(d, LD_list, region, mu, x, s,
+                                       _logdet_sdp_evs(X_list, S_list),
+                                       neighborhood, beta, theta):
+            break
+        t = np.full(data.n_l, mu)
+        if region > 0:
+            idx = LD_list[region - 1]
+            t[idx] = d[idx]
+        dx, dy, ds, dX, dS, _ = _newton_direction_sdp(
+            data, x, y, s, X_list, S_list, 1.0, mu, r_c_l_extra=t - mu)
+        amax = min(_alpha_max(x, dx), _alpha_max(s, ds))
+        for Xk, dXk in zip(X_list, dX):
+            amax = min(amax, _sdp_alpha_max(Xk, dXk))
+        for Sk, dSk in zip(S_list, dS):
+            amax = min(amax, _sdp_alpha_max(Sk, dSk))
+        a = 0.5 if not np.isfinite(amax) else min(0.5, 0.99 * amax)
+        if a <= _MIN_STEP:
+            break
+        x = x + a * dx
+        y = y + a * dy
+        s = s + a * ds
+        X_list = [Xk + a * dXk for Xk, dXk in zip(X_list, dX)]
+        S_list = [Sk + a * dSk for Sk, dSk in zip(S_list, dS)]
+    return x, y, s, X_list, S_list
+
+
+def _logdet_sdp(A_diag, A_sparse, A_dense, b, c, d, A_sdp, sdp_sizes, *,
+                tol_opt=1e-8, tol_feas=1e-8, max_iter=500, row0=0,
+                neighborhood="wide", beta=0.5, theta=0.25,
+                sigma_min=0.1, phase1_margin=0.5, layer_delta=0.1,
+                no_progress_k=20, verbose=False):
+    """Layered long-step path-following for
+
+        min  c^T x - sum_j d_j log x_j + sum_k <C_k, X_k>
+        s.t. A x + sum_k A_k svec(X_k) = b,  x >= 0,  X_k >= 0
+
+    (the log terms act on the LP variables only).  The three phases of
+    :func:`logdet_ipm` carry over to the mixed cone: Phase I finds a
+    feasible point via the SDP-aware homogeneous embedding and climbs the
+    ordinary central path back above the largest weight; Phase II-a
+    target-follows the extended central path through the layer waypoints
+    (the fixed weighted coordinates keep ``x_j s_j = d_j``, the SDP blocks
+    stay free at mu); Phase II-b is a standard cone IPM on the free part
+    (unweighted LP coordinates plus all SDP blocks) with the weighted
+    coordinates fixed.  No preprocessing is performed; the SDP blocks use
+    the dense-column NT direction of :func:`feasible_ipm_sdp`.
+    """
+    data = LPData(b, c, A_diag, A_sparse, A_dense, row0,
+                  A_sdp=A_sdp, sdp_sizes=sdp_sizes)
+    if not data.sdp_sizes:
+        raise ValueError("_logdet_sdp requires at least one SDP block")
+    n_l = data.n_l
+    K = len(data.sdp_sizes)
+    dim_sdp = sum(data.sdp_sizes)
+    dim = n_l + dim_sdp
+    d = np.array(d, dtype=float, copy=True).ravel()
+    if d.size != n_l:
+        raise ValueError(f"d has size {d.size} but the LP part has "
+                         f"{n_l} variables")
+    if np.any(d < 0.0):
+        raise ValueError("log-term weights d must be >= 0 (a negative weight "
+                         "makes the objective nonconvex)")
+    if neighborhood not in ("wide", "narrow"):
+        raise ValueError(f"neighborhood must be 'wide' or 'narrow', "
+                         f"got {neighborhood!r}")
+    c_hat, LD_list, b_lv = _logdet_levels(d, dim_extra=dim_sdp)
+    D = c_hat.size
+    sum_d = float(d.sum())
+    c_l = data.c[:n_l]
+
+    def total_comp(X=None, S=None, x=None, s=None):
+        X = X_list if X is None else X
+        S = S_list if S is None else S
+        x = _x if x is None else x
+        s = _s if s is None else s
+        return float(x @ s) + sum(float(np.sum(Xk * Sk))
+                                  for Xk, Sk in zip(X, S))
+
+    # ---- degenerate branch: no log terms -> plain LP + SDP ------------------
+    if D == 0:
+        e = embedding_ipm(A_diag, A_sparse, A_dense, b, c, target_mu=1.0,
+                          preprocess=False, A_sdp=A_sdp, sdp_sizes=sdp_sizes,
+                          tol_opt=tol_opt, tol_feas=tol_feas,
+                          max_iter=max_iter, verbose=verbose)
+        if e.status not in ("feasible_point", "optimal"):
+            return LogdetResult(x=e.x, y=e.y, s=e.s, X=e.X, S=e.S, mu=e.mu,
+                                gap=0.0, objective=float("nan"),
+                                status=e.status, iterations=0,
+                                phase1_iterations=e.iterations, fixed_count=0,
+                                primal_res=e.primal_res, dual_res=e.dual_res,
+                                primal_rel=e.primal_rel, dual_rel=e.dual_rel,
+                                gap_rel=e.gap_rel)
+        r = feasible_ipm(A_diag, A_sparse, A_dense, b, c, e.x, e.y, e.s,
+                         preprocess=False, A_sdp=A_sdp, sdp_sizes=sdp_sizes,
+                         X0=e.X, S0=e.S, tol_opt=tol_opt, tol_feas=tol_feas,
+                         max_iter=max_iter, verbose=verbose)
+        xa = np.concatenate([r.x] + [_svec(Xk) for Xk in r.X])
+        return LogdetResult(x=r.x, y=r.y, s=r.s, X=r.X, S=r.S, mu=r.mu,
+                            gap=r.mu * dim,
+                            objective=float(c @ xa), status=r.status,
+                            iterations=r.iterations,
+                            phase1_iterations=e.iterations, fixed_count=0,
+                            primal_res=r.primal_res, dual_res=r.dual_res,
+                            primal_rel=r.primal_rel, dual_rel=r.dual_rel,
+                            gap_rel=r.gap_rel)
+
+    # ---- Phase I: feasible point, then ascent above the largest weight ------
+    target_mu = c_hat[0] * (1.0 + phase1_margin)
+    e = embedding_ipm(A_diag, A_sparse, A_dense, b, c, target_mu=target_mu,
+                      preprocess=False, A_sdp=A_sdp, sdp_sizes=sdp_sizes,
+                      tol_opt=tol_opt, tol_feas=tol_feas,
+                      max_iter=max_iter, verbose=verbose)
+    if e.status in ("primal_infeasible", "dual_infeasible"):
+        return LogdetResult(x=None, y=None, s=None, X=None, S=None, mu=e.mu,
+                            gap=np.inf, objective=float("nan"),
+                            status=e.status, iterations=0,
+                            phase1_iterations=e.iterations, fixed_count=0,
+                            primal_res=np.inf, dual_res=np.inf,
+                            primal_rel=np.inf, dual_rel=np.inf,
+                            gap_rel=np.inf)
+    if e.status not in ("feasible_point", "optimal"):
+        return LogdetResult(x=e.x, y=e.y, s=e.s, X=e.X, S=e.S, mu=e.mu,
+                            gap=np.inf, objective=float("nan"),
+                            status=e.status, iterations=0,
+                            phase1_iterations=e.iterations, fixed_count=0,
+                            primal_res=e.primal_res, dual_res=e.dual_res,
+                            primal_rel=e.primal_rel, dual_rel=e.dual_rel,
+                            gap_rel=e.gap_rel)
+
+    _x = np.asarray(e.x, dtype=float).copy()
+    _y = np.asarray(e.y, dtype=float).copy()
+    _s = np.asarray(e.s, dtype=float).copy()
+    X_list = [np.asarray(Xk, dtype=float).copy() for Xk in e.X]
+    S_list = [np.asarray(Sk, dtype=float).copy() for Sk in e.S]
+
+    ascent_iters = 0
+    if total_comp() / dim <= c_hat[0]:
+        if verbose:
+            _ipm_progress_header(
+                f"Log-det IPM with SDP blocks Phase I (ascent to mu > "
+                f"{c_hat[0] * (1.0 + phase1_margin):.3e})", data.m,
+                n_l + data.n_sdp)
+        _x, _y, _s, X_list, S_list, ascent_iters, ok = _logdet_ascent_sdp(
+            data, beta, _x, _y, _s, X_list, S_list,
+            c_hat[0] * (1.0 + phase1_margin), max_iter, verbose)
+        if not ok:
+            return LogdetResult(x=_x, y=_y, s=_s, X=X_list, S=S_list,
+                                mu=total_comp() / dim, gap=np.inf,
+                                objective=float("nan"),
+                                status="numerical_error", iterations=0,
+                                phase1_iterations=e.iterations + ascent_iters,
+                                fixed_count=0,
+                                primal_res=np.inf, dual_res=np.inf,
+                                primal_rel=np.inf, dual_rel=np.inf,
+                                gap_rel=np.inf)
+    _x, _y, _s, X_list, S_list = _logdet_center_sdp(
+        data, d, c_hat, LD_list, b_lv, dim_sdp, _x, _y, _s, X_list, S_list,
+        neighborhood, beta, theta)
+
+    # ---- Phase II: layered descent -----------------------------------------
+    if D > 1:
+        delta = layer_delta * float(np.min(c_hat[:-1] - c_hat[1:]))
+    else:
+        delta = layer_delta * float(c_hat[0])
+    # the final region is non-degenerate whenever SDP blocks are present:
+    # the free part keeps the unweighted LP coordinates and all blocks
+    n_free_final = (n_l - LD_list[-1].size) + dim_sdp
+    waypoints = [float(w) - delta for w in c_hat]
+    layer = 0
+    mu_target = waypoints[0]
+    mu_final = tol_opt / n_free_final if n_free_final else tol_opt
+
+    def residuals():
+        r_p = float(np.linalg.norm(data.b - data.A_matvec(np.concatenate(
+            [_x] + [_svec(Xk) for Xk in X_list]))))
+        r_d = float(np.linalg.norm(
+            c_l - data.AT_matvec(_y)[:n_l] - _s) ** 2)
+        for k in range(K):
+            r_dk = (_smat(c[data.idx_sdp[k]])
+                    - _smat(data.A_sdp[k].T @ _y) - S_list[k])
+            r_d += float(np.linalg.norm(r_dk) ** 2)
+        return r_p, float(np.sqrt(r_d))
+
+    def dobj():
+        ld = d > 0.0
+        return (float(c_l @ _x)
+                - float(d[ld] @ np.log(_x[ld]))
+                + sum(float(np.sum(_smat(c[data.idx_sdp[k]]) * Xk))
+                      for k, Xk in enumerate(X_list)))
+
+    def header():
+        if verbose:
+            _ipm_progress_header(
+                f"Log-det IPM with SDP blocks (layer d={layer}, "
+                f"target={mu_target:.3e}, neighborhood={neighborhood})",
+                data.m, n_l + data.n_sdp,
+                labels=["it", "dobj", "mu", "rate", "p_feas", "d_feas"])
+
+    xs_sum = total_comp()
+    region, mu = _logdet_mu(d, xs_sum, c_hat, LD_list, b_lv,
+                            dim_extra=dim_sdp)
+    mu0 = mu
+    prev_mu = None
+    no_progress = 0
+    status = "iter_limit"
+    it = 0
+    mu_path = [mu]
+    header()
+
+    while it < max_iter:
+        p_res, d_res = residuals()
+        xs_sum = total_comp()
+        region, mu = _logdet_mu(d, xs_sum, c_hat, LD_list, b_lv,
+                                dim_extra=dim_sdp)
+        gap = xs_sum - sum_d
+        if verbose:
+            _ipm_progress_line(it, dobj(), mu,
+                               None if prev_mu is None else mu / prev_mu,
+                               p_res, d_res)
+        # stop only in the final phase (see the logdet_ipm loop)
+        if (layer == D and gap <= tol_opt * (1.0 + _LOGDET_SLACK)
+                and p_res <= tol_feas and d_res <= tol_feas):
+            status = "optimal"
+            break
+
+        # one target-following iteration (the paper's long step)
+        s_min = max(sigma_min, 0.5) if neighborhood == "narrow" else sigma_min
+        sigma = (s_min if layer == D and mu <= mu_target / s_min
+                 else min(max(mu_target / mu, s_min), 1.0))
+        t = np.full(n_l, sigma * mu)
+        if layer == D:
+            t[LD_list[D - 1]] = d[LD_list[D - 1]]
+        elif region > 0:
+            t[LD_list[region - 1]] = d[LD_list[region - 1]]
+        r_c_l_extra = t - sigma * mu
+        try:
+            dx, dy, ds, dX, dS, _ = _newton_direction_sdp(
+                data, _x, _y, _s, X_list, S_list, sigma, mu,
+                r_c_l_extra=r_c_l_extra)
+        except NumericalError:
+            status = ("optimal"
+                      if (layer == D and _numerically_optimal(
+                              gap, p_res, d_res, tol_opt, tol_feas))
+                      else "numerical_error")
+            break
+        alpha = _logdet_sdp_step_to_neighborhood(
+            d, c_hat, LD_list, b_lv, dim_sdp, data,
+            _x, _s, X_list, S_list, dx, ds, dX, dS,
+            neighborhood, beta, theta)
+        if alpha < _LOGDET_ALPHA_FLOOR:
+            # Safeguard: the target step collapsed.  Recenter with forward
+            # sigma = 1 path-target steps (the _center_lp analog, capped at
+            # 0.5 per step so near-boundary blocks cannot underflow) until
+            # comfortably inside the neighborhood -- one step is not enough
+            # when a coordinate sits at the low edge of the narrow ball --
+            # then retry the target step.
+            for step_i in range(8):
+                region_c, mu_c = _logdet_mu(d, total_comp(), c_hat, LD_list,
+                                            b_lv, dim_extra=dim_sdp)
+                margin = (0.8 * theta if neighborhood == "narrow" else beta)
+                # always take at least two centering steps: a rank-deficient
+                # block's S can have null eigenvalues at roundoff while the
+                # ball deviation is exactly 0 (the nulls are invisible to the
+                # complementarity spectrum), and only the sigma = 1 steps
+                # lift them back toward mu / lambda_max(X)
+                if step_i >= 2 and _logdet_sdp_in_neighborhood(
+                        d, LD_list, region_c, mu_c, _x, _s,
+                        _logdet_sdp_evs(X_list, S_list),
+                        neighborhood, margin, theta):
+                    break
+                t_c = np.full(n_l, mu_c)
+                if layer == D:
+                    t_c[LD_list[D - 1]] = d[LD_list[D - 1]]
+                elif region_c > 0:
+                    t_c[LD_list[region_c - 1]] = d[LD_list[region_c - 1]]
+                try:
+                    dx, dy, ds, dX, dS, _ = _newton_direction_sdp(
+                        data, _x, _y, _s, X_list, S_list, 1.0, mu_c,
+                        r_c_l_extra=t_c - mu_c)
+                except NumericalError:
+                    break
+                amax = min(_alpha_max(_x, dx), _alpha_max(_s, ds))
+                for Xk, dXk in zip(X_list, dX):
+                    amax = min(amax, _sdp_alpha_max(Xk, dXk))
+                for Sk, dSk in zip(S_list, dS):
+                    amax = min(amax, _sdp_alpha_max(Sk, dSk))
+                a = 0.5 if not np.isfinite(amax) else min(0.5, 0.99 * amax)
+                if a <= _MIN_STEP:
+                    break
+                _x = _x + a * dx
+                _y = _y + a * dy
+                _s = _s + a * ds
+                X_list = [Xk + a * dXk for Xk, dXk in zip(X_list, dX)]
+                S_list = [Sk + a * dSk for Sk, dSk in zip(S_list, dS)]
+            # the recentering keeps mu invariant by design: it is deliberate
+            # progress toward the path, not a stall
+            no_progress = 0
+            # retry the target step from the recentered point
+            xs_sum_c = total_comp()
+            region_c, mu_c = _logdet_mu(d, xs_sum_c, c_hat, LD_list, b_lv,
+                                        dim_extra=dim_sdp)
+            sigma = (s_min if layer == D and mu_c <= mu_target / s_min
+                     else min(max(mu_target / mu_c, s_min), 1.0))
+            t = np.full(n_l, sigma * mu_c)
+            if layer == D:
+                t[LD_list[D - 1]] = d[LD_list[D - 1]]
+            elif region_c > 0:
+                t[LD_list[region_c - 1]] = d[LD_list[region_c - 1]]
+            try:
+                dx, dy, ds, dX, dS, _ = _newton_direction_sdp(
+                    data, _x, _y, _s, X_list, S_list, sigma, mu_c,
+                    r_c_l_extra=t - sigma * mu_c)
+            except NumericalError:
+                status = ("optimal"
+                          if (layer == D and _numerically_optimal(
+                                  gap, p_res, d_res, tol_opt, tol_feas))
+                          else "numerical_error")
+                break
+            alpha = _logdet_sdp_step_to_neighborhood(
+                d, c_hat, LD_list, b_lv, dim_sdp, data,
+                _x, _s, X_list, S_list, dx, ds, dX, dS,
+                neighborhood, beta, theta)
+            if alpha <= _MIN_STEP:
+                status = ("optimal"
+                          if (layer == D and _numerically_optimal(
+                                  gap, p_res, d_res, tol_opt, tol_feas))
+                          else "numerical_error")
+                break
+        _x = _x + alpha * dx
+        _y = _y + alpha * dy
+        _s = _s + alpha * ds
+        X_list = [Xk + alpha * dXk for Xk, dXk in zip(X_list, dX)]
+        S_list = [Sk + alpha * dSk for Sk, dSk in zip(S_list, dS)]
+
+        mu_old = mu
+        xs_sum = total_comp()
+        region, mu = _logdet_mu(d, xs_sum, c_hat, LD_list, b_lv,
+                                dim_extra=dim_sdp)
+        if not np.isfinite(mu) or mu <= 0.0:
+            status = "numerical_error"
+            break
+        mu_path.append(mu)
+
+        # advance the layer: mu has reached the current waypoint
+        advanced = False
+        while layer < D and mu <= waypoints[layer] * (1.0 + _LOGDET_SLACK):
+            layer += 1
+            advanced = True
+        if advanced:
+            mu_target = waypoints[layer] if layer < D else mu_final
+            mu0 = mu            # floor reference for the new phase
+            prev_mu = None
+            no_progress = 0
+            header()
+
+        if _no_progress(mu, mu_old, mu0):
+            no_progress += 1
+            if no_progress >= no_progress_k:
+                p_res, d_res = residuals()
+                status = ("optimal"
+                          if (layer == D and _numerically_optimal(
+                                  xs_sum - sum_d, p_res, d_res,
+                                  tol_opt, tol_feas))
+                          else "no_progress")
+                break
+        else:
+            no_progress = 0
+        prev_mu = mu
+        it += 1
+
+    # ---- recover the final iterate (no preprocessing: direct) ---------------
+    xs_sum = total_comp()
+    region, mu = _logdet_mu(d, xs_sum, c_hat, LD_list, b_lv,
+                            dim_extra=dim_sdp)
+    gap = xs_sum - sum_d
+    fixed_count = (int(LD_list[D - 1].size) if layer == D
+                   else (int(LD_list[region - 1].size) if region > 0 else 0))
+    p_res, d_res = residuals()
+    ld = d > 0.0
+    objective = (float(c_l @ _x)
+                 - (float(d[ld] @ np.log(_x[ld])) if np.any(ld) else 0.0)
+                 + sum(float(np.sum(_smat(c[data.idx_sdp[k]]) * Xk))
+                       for k, Xk in enumerate(X_list)))
+    xa = np.concatenate([_x] + [_svec(Xk) for Xk in X_list])
+    sa = np.concatenate([_s] + [_svec(Sk) for Sk in S_list])
+    p_rel, d_rel, _ = _scaled_errors(data, xa, _y, sa)
+    gap_rel = gap / (1.0 + abs(float(c @ xa)) + abs(float(b @ _y)) + sum_d)
+
+    return LogdetResult(x=_x, y=_y, s=_s, X=X_list, S=S_list, mu=mu,
+                        gap=gap, objective=objective, status=status,
+                        iterations=it,
+                        phase1_iterations=e.iterations + ascent_iters,
+                        fixed_count=fixed_count, primal_res=p_res,
+                        dual_res=d_res, primal_rel=p_rel, dual_rel=d_rel,
+                        gap_rel=gap_rel, mu_path=mu_path)
